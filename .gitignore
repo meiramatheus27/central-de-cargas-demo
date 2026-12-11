@@ -1,7 +1,7 @@
 # So entra o que esta liberado aqui
 /*
 !/.gitignore
-!/LEIA-ME.md
+!/README.md
 !/Programa/
 /Programa/*
 !/Programa/*.py
