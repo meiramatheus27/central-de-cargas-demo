@@ -1,0 +1,8 @@
+# So entra o que esta liberado aqui
+/*
+!/.gitignore
+!/LEIA-ME.md
+!/Programa/
+/Programa/*
+!/Programa/*.py
+!/Programa/*.ps1

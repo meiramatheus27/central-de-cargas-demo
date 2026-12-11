@@ -1,0 +1,1352 @@
+"""Central de Cargas: uma janela so para vigiar, baixar a nota que falta, conferir e emitir CT-e e MDF-e.
+
+Com a emissao automatica ligada (vigia.json, "emissao_automatica"), a carga liberada comeca sozinha, uma por vez e UMA vez so:
+se parar, e da pessoa. Baixar no Meu Danfe continua com a pessoa.
+"""
+import argparse
+import ctypes
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from datetime import datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from tkinter import messagebox
+
+try:
+    import customtkinter as ctk
+except ImportError:  # computador novo, sem a biblioteca do visual
+    messagebox.showerror("Central de Cargas", "Falta instalar o visual da Central. No PowerShell:\n\npy -m pip install customtkinter")
+    raise
+
+import avisos
+import cofre
+import complementar
+import conversa
+import danfe
+import emitir
+import frota
+import gw
+import historico
+import limpeza
+import vigia
+import visual as v
+import whatsapp
+import zap
+
+PROGRAMA = Path(__file__).resolve().parent
+# situacao -> cor da etiqueta, na ordem em que aparecem na lista
+TONS = {"cancelada": "vermelho", "parada": "vermelho", "pronta": "verde", "baixar": "amarelo", "aguarde": "cinza", "lendo": "cinza", "frete": "vermelho", "semxml": "vermelho", "feita": "verde"}
+ORDEM = list(TONS)
+COMPLEMENTAR = "complementar"
+OLHAR_SEFAZ = 300  # segundos entre uma olhada e outra no portal da SEFAZ
+PARADO = 120  # segundos parado esperando a pessoa antes de chamar no celular
+PRONTO, CHAMANDO = "tada.wav", "Windows Exclamation.wav"  # sons dos avisos
+FALTAR = 10  # quantos XMLs podem faltar na emissao automatica, se a pessoa nao mudar
+
+
+# ------------------------------------------------------------------ regras
+def notas_principais(base, numero):
+    """As notas do CNPJ que tem mais notas, da maior para a menor: do XML de uma delas saem o produto e o NCM do CT-e."""
+    grupos = {}
+    for n in vigia.ler_json(vigia.pasta_cargas(base) / f"{numero}.json", {}).get("notas", []):
+        grupos.setdefault(n["chave"][6:20], []).append(n)
+    return sorted(max(grupos.values(), key=lambda g: (len(g), sum(Decimal(n["valor"]) for n in g)), default=[]), key=lambda n: -Decimal(n["valor"]))
+
+
+def emissao(base, numero):
+    """Em que passo a emissao automatica desta carga esta (escrito pelo emitir.py)."""
+    return vigia.ler_json(base / "Programa" / "emissao" / f"{numero}.json", {})
+
+
+def limite_xml(base):
+    """Quantos XMLs podem faltar para emitir sozinha, ou None com a emissao automatica desligada."""
+    cfg = vigia.ler_json(base / "Programa" / "vigia.json", {})
+    return int(cfg.get("max_xml_faltando", FALTAR)) if cfg.get("emissao_automatica") else None
+
+
+def pausada(base):
+    """Hora em que a pessoa pausou as emissoes, ou "" """
+    return vigia.ler_json(base / "Programa" / "vigia.json", {}).get("pausada", "")
+
+
+def na_frente():
+    """Uma janela da Central e a que a pessoa esta usando agora?"""
+    u, dono = ctypes.windll.user32, ctypes.c_ulong()
+    u.GetWindowThreadProcessId(ctypes.c_void_p(u.GetForegroundWindow()), ctypes.byref(dono))
+    return dono.value == os.getpid()
+
+
+def situacao(c, base, feitas, agora=None, limite=None):
+    """(codigo, texto, chave da nota a baixar ou None) de uma carga do resumo."""
+    numero = str(c["Carga"])
+    e = emissao(base, numero)
+    if numero in feitas or e.get("etapa") == "pronto":
+        return "feita", "CT-e e MDF-e emitidos" if e.get("etapa") == "pronto" else "CT-e emitido", None
+    if e.get("sefaz"):
+        return "parada", "Emissões pausadas" if pausada(base) else "Aguardando SEFAZ", None
+    if e.get("pedido") or e.get("etapa") not in (None, "cte"):
+        return "parada", "Emissão incompleta", None
+    if e.get("auto") and e.get("aviso"):
+        return "parada", "Ação necessária", None
+    notas = notas_principais(base, numero)
+    if not notas:
+        return "lendo", "Processando notas", None
+    # com a pessoa clicando basta um XML. Sozinha, so com o da maior nota: e dela que sai o produto (pedido do usuario em 10/12/2026)
+    faltam = {n["chave"] for n in notas} & set(c.get("Faltam") or [])
+    maior = notas[0]["chave"]
+    falta = maior if len(faltam) == len(notas) or limite is not None and maior in faltam else None
+    pedido = f"XML da nota {notas[0]['numero']} pendente" if falta else ""
+    if c["Frete"] == "VERIFICAR":
+        return "frete", vigia.sem_frete(c)[0] or "Frete a verificar", falta
+    hora = vigia.liberada_as(base, numero)
+    if hora > (agora or datetime.now()):
+        return "aguarde", f"Liberação às {hora:%H:%M}" + (f"  •  {pedido}" if falta else ""), falta
+    if limite is not None and len(faltam) > limite:
+        return "baixar", f"{len(faltam)} XMLs pendentes", falta
+    return ("baixar", pedido, falta) if falta else ("pronta", "Pronta para emitir", None)
+
+
+def pedido_de_xml(c):
+    """'Por favor enviar os XMLs do BDV 100001 Loja A/Loja B' (modelo do usuario, 11/12/2026)."""
+    nome = lambda t: " ".join(p.lower() if i and p in ("DE", "DA", "DO", "DAS", "DOS", "E") else p.capitalize() for i, p in enumerate(t.split()))
+    return f"Por favor enviar os XMLs do BDV {c['Carga']} {'/'.join(map(nome, c['Lojas']))}".strip()
+
+
+def ler_feitas(base):
+    arq = base / "Programa" / "emitidas.txt"
+    return set(arq.read_text(encoding="utf-8-sig").split()) if arq.exists() else set()
+
+
+def gravar_feitas(base, numeros):
+    vigia.gravar(base / "Programa" / "emitidas.txt", "".join(f"{n}\n" for n in sorted(numeros)))
+
+
+def arquivo_desfazer(base):
+    """Cargas canceladas no Fast Delivery depois de emitidas: {carga: dados, "em": quando, "resolvida": quando}."""
+    return base / "Programa" / "canceladas_emitidas.json"
+
+
+def chaves_da_carga(base, n):
+    arq = vigia.pasta_cargas(base) / f"{n}.txt"
+    return re.findall(r"(?m)^\d{44}$", arq.read_text(encoding="utf-8-sig")) if arq.exists() else []
+
+
+def dados_da_cancelada(base, n, c, r):
+    """Placa, motorista e empresa: do historico, do resumo ou, com a Central recem-aberta, do cadastro."""
+    if not r and not c:
+        arq = vigia.pasta_cargas(base) / f"{n}.txt"
+        x = dict(re.findall(r"(?m)^(\w+)=(.*)$", arq.read_text(encoding="utf-8-sig"))) if arq.exists() else {}
+        c = {"Placa": x.get("placa", "").strip(), "Motorista": x.get("motorista", "").strip(), "Empresa": ""}
+        cad = vigia.cadastro(base, "placas.csv")
+        if cad.exists():
+            c["Empresa"] = next((l.split(";")[1].strip() for l in cad.read_text(encoding="utf-8-sig").splitlines() if l.split(";")[0].strip().upper() == c["Placa"]), "")
+    r = r or {"placa": c["Placa"], "motorista": c["Motorista"], "empresa": c["Empresa"], "frete": c.get("Frete", "")}
+    return {**{k: r.get(k, "") for k in ("placa", "motorista", "empresa", "frete", "cte", "mdfe", "cte_em", "mdfe_em")}, "chaves": chaves_da_carga(base, n)}
+
+
+# ------------------------------------------------------------------ janela
+class Central:
+    def __init__(self, raiz, base, baixados, conferir=None, vigia_ligado=None, ligar_vigia=None):
+        self.raiz, self.base, self.baixados = raiz, base, baixados
+        self.conferir_fn = conferir or (lambda: vigia.conferir(base))
+        self.vigia_ligado = vigia_ligado or (lambda: vigia.ligado(vigia.TRAVA))
+        self.ligar_fn = ligar_vigia or self._ligar_vigia
+        self.resumo, self.linhas, self.tentadas = [], {}, set()
+        self.conferindo, self.resultado, self.gw, self.todos, self.aviso = False, None, None, None, ""
+        self.limpar_ja, self.j_contas, self.j_compl, self.j_auto, self.j_copia = False, None, None, None, None
+        self.desfazer = vigia.ler_json(arquivo_desfazer(base), {})
+        # SEFAZ no portal nacional: estado, desde, visto, svc (contingencia) e falhou (hora em que o site nao abriu)
+        self.portal = vigia.ler_json(base / "Programa" / "sefaz.json", {})
+        if self.portal.get("visto", "") < emitir.daqui_a(-30):
+            self.portal = {}  # faz tempo: nao da para dizer desde quando
+        self.lido, self.olhei, self.olhou = None, 0, False  # leitura que chegou, hora da ultima, e se ja houve alguma
+        self.todas, self.auto = {}, False  # auto: a emissao em andamento comecou sozinha
+        self.pagina, self.sel, self.cliquei = "cargas", None, 0
+        self.sinal_em = 0  # quando dar o proximo sinal de vida
+        self.parado, self.chamei = {}, set()  # o que espera a pessoa e desde quando; o que ja foi para o celular
+        self.cartoes, self.acoes, self.ordem, self.detalhe = {}, {}, [], ""  # cartoes: carga -> (quadro, o que ele mostra)
+        self.coladas = []  # cargas coladas no WhatsApp, avisadas pelo whatsapp.py
+        self.hist = historico.ler(base)  # tudo o que ja foi emitido
+        self.zap, self.ensaio, self.j_avisos, self.j_zap, self.alertei, self.copiei = None, None, None, None, 0, None
+        self.retomar_zap()
+        self.caiu, self.religadas = None, []  # quando o vigia caiu e quando foi religado
+        self.desenhar()
+        self.conferir()
+        if not self.vigia_ligado():
+            self.ligar_fn()
+        self.ciclo()
+
+    def desenhar(self):
+        r = self.raiz
+        r.title("Central de Cargas")
+        r.geometry("1120x700")
+        r.minsize(1000, 640)
+        r.configure(fg_color=v.FUNDO)
+        self.desenhar_lateral()
+        meio = ctk.CTkFrame(r, fg_color="transparent")
+        meio.pack(side="left", fill="both", expand=True, padx=24, pady=(20, 12))
+
+        topo = ctk.CTkFrame(meio, fg_color="transparent")
+        topo.pack(fill="x")
+        self.titulo = v.texto(topo, "Cargas para emitir", 24, True)
+        self.titulo.pack(side="left")
+        self.b_vigia = v.botao(topo, "Atualizar", self.verificar_agora)
+        self.b_vigia.pack(side="right")
+        self.b_pausa = v.botao(topo, "Pausar emissões", self.pausar)
+        self.b_pausa.pack(side="right", padx=(0, 8))
+        self.b_limpar = v.botao(topo, "Limpar emitidas", self.limpar_agora)
+
+        self.faixa = ctk.CTkFrame(meio, corner_radius=8)
+        self.faixa.pack(fill="x", pady=(12, 0))
+        self.luz = v.texto(self.faixa, "", 13, True, wraplength=620)
+        self.luz.pack(side="left", padx=14, pady=9)
+        self.b_login = v.botao(self.faixa, "Abrir Contas", self.contas, height=28)
+
+        self.faixa_sefaz = ctk.CTkFrame(meio, corner_radius=8)
+        self.faixa_sefaz.pack(fill="x", pady=(6, 0))
+        self.luz_sefaz = v.texto(self.faixa_sefaz, "", 13, True, wraplength=640)
+        self.luz_sefaz.pack(side="left", padx=14, pady=9)
+        v.botao(self.faixa_sefaz, "Ver no site", lambda: webbrowser.open(emitir.PORTAL), height=28).pack(side="right", padx=8)
+
+        self.faixa_alerta = ctk.CTkFrame(meio, corner_radius=8, fg_color=v.TONS["amarelo"][0])
+        self.luz_alerta = v.texto(self.faixa_alerta, "", 13, True, cor=v.TONS["amarelo"][1], wraplength=760)
+        self.luz_alerta.pack(side="left", padx=14, pady=9)
+        self.busca = ctk.CTkEntry(meio, height=36, font=v.fonte(14), placeholder_text="Buscar por placa, motorista, carga, loja, CT-e ou MDF-e", fg_color=v.CARTAO, border_color=v.BORDA,
+                                  text_color=v.TEXTO, placeholder_text_color=v.SUAVE, border_width=1)
+        self.busca.bind("<KeyRelease>", lambda e: self.atualizar())
+
+        self.contadores = ctk.CTkFrame(meio, fg_color="transparent")
+        self.contadores.pack(fill="x", pady=(12, 4))
+        self.numeros = {}
+        for i, (nome, codigos) in enumerate((("Prontas", ("pronta",)), ("XML pendente", ("baixar",)), ("Aguardando", ("aguarde", "lendo")), ("Requerem atenção", ("parada", "frete", "semxml", "cancelada")))):
+            self.contadores.columnconfigure(i, weight=1, uniform="c")
+            q = ctk.CTkFrame(self.contadores, fg_color=v.CARTAO, border_width=1, border_color=v.BORDA, corner_radius=10)
+            q.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 10, 0))
+            n = v.texto(q, "0", 26, True)
+            n.pack(side="left", padx=(16, 10), pady=8)
+            v.texto(q, nome, 13, cor=v.SUAVE).pack(side="left")
+            self.numeros[codigos] = n
+
+        self.recado = v.texto(meio, "", 12, cor=v.SUAVE)
+        self.recado.pack(side="bottom", fill="x", pady=(8, 0))
+        self.lista = ctk.CTkScrollableFrame(meio, fg_color="transparent", corner_radius=0, scrollbar_button_color=v.BORDA, scrollbar_button_hover_color=v.SUAVE)
+        self.lista.pack(fill="both", expand=True, pady=(8, 0))
+        self.frota = frota.Tela(meio, r, self.base, self.frota_mudou)
+        self.relatorio = historico.Tela(meio, self.base)
+        self.vazio = v.texto(self.lista, "", 14, cor=v.SUAVE, anchor="center", justify="center", wraplength=560)
+        r.protocol("WM_DELETE_WINDOW", self.fechar)
+
+    def desenhar_lateral(self):
+        lado = ctk.CTkFrame(self.raiz, width=224, corner_radius=0, fg_color=v.LATERAL)
+        lado.pack(side="left", fill="y")
+        lado.pack_propagate(False)
+        v.texto(lado, "Central de Cargas", 17, True, cor="#FFFFFF").pack(fill="x", padx=18, pady=(22, 20))
+        self.menu = {}
+        for nome, icone, rotulo, acao in (("cargas", "\uE7B8", "Cargas", lambda: self.ir("cargas")), ("emitidas", "\uE73E", "Emitidas", lambda: self.ir("emitidas")),
+                                          ("compl", "\uE710", "CT-e complementar", self.complementar), ("auto", "\uE945", "Emissão automática", self.automatica),
+                                          ("zap", "\uE724", "WhatsApp", self.whats_auto), ("avisos", "\uEA8F", "Avisos", self.abrir_avisos), ("copia", "\uE74E", "Cópia de segurança", self.abrir_copia), (None,) * 4,
+                                          ("frota", "\uE77B", "Caminhões e motoristas", lambda: self.ir("frota")),
+                                          ("resumo", "\uE8A5", "Resumo das notas", self.abrir_resumo), ("relatorio", "\uE9D2", "Relatório do mês", lambda: self.ir("relatorio")), ("contas", "\uE72E", "Contas", self.contas)):
+            if not nome:
+                ctk.CTkFrame(lado, height=1, fg_color=v.LATERAL_ITEM).pack(fill="x", padx=18, pady=12)
+                continue
+            q = ctk.CTkFrame(lado, height=38, corner_radius=8, fg_color="transparent", cursor="hand2")
+            q.pack(fill="x", padx=10, pady=1)
+            q.pack_propagate(False)
+            ctk.CTkLabel(q, text=icone, font=(v.ICONES, 15), text_color=v.LATERAL_TEXTO, width=22).pack(side="left", padx=(10, 8))
+            t = v.texto(q, rotulo, 13, cor=v.LATERAL_TEXTO)
+            t.pack(side="left")
+            if nome == "emitidas":
+                self.t_emitidas = t
+            for w in (q, *q.winfo_children()):
+                w.bind("<Button-1>", lambda e, a=acao: a())
+                w.bind("<Enter>", lambda e, q=q: q.configure(fg_color=v.LATERAL_ITEM))
+                w.bind("<Leave>", lambda e, q=q, n=nome: q.configure(fg_color=v.LATERAL_ITEM if n == self.pagina else "transparent"))
+            self.menu[nome] = q
+        self.menu["cargas"].configure(fg_color=v.LATERAL_ITEM)
+        self.escuro = ctk.CTkSwitch(lado, text="Modo escuro", command=self.trocar_tema, font=v.fonte(12), text_color=v.LATERAL_TEXTO, progress_color=v.ACAO)
+        self.escuro.pack(side="bottom", anchor="w", padx=18, pady=18)
+        if ctk.get_appearance_mode() == "Dark":
+            self.escuro.select()
+
+    def trocar_tema(self):
+        tema = "dark" if self.escuro.get() else "light"
+        ctk.set_appearance_mode(tema)
+        vigia.gravar(self.base / "Programa" / "visual.json", f'{{"tema": "{tema}"}}')
+
+    def abrir_resumo(self):
+        """A pagina abre no mesmo modo, claro ou escuro, em que a Central esta."""
+        arq = vigia.cadastro(self.base, "Resumo.html")
+        try:
+            vigia.gravar(arq, re.sub(r"data-tema='\w+'", f"data-tema='{ctk.get_appearance_mode().lower()}'", arq.read_text(encoding="utf-8-sig"), count=1), "utf-8-sig")
+        except OSError:
+            pass  # sendo gravada agora: abre como esta
+        try:
+            os.startfile(arq)
+        except OSError:
+            self.aviso = "Resumo ainda não disponível. Tente novamente em um minuto."
+
+    def ir(self, pagina):
+        self.pagina, self.sel = pagina, None
+        for nome, q in self.menu.items():
+            q.configure(fg_color=v.LATERAL_ITEM if nome == pagina else "transparent")
+        self.titulo.configure(text={"cargas": "Cargas para emitir", "emitidas": "Cargas emitidas", "frota": "Caminhões e motoristas", "relatorio": "Relatório do mês"}[pagina])
+        for peca in (self.b_limpar, self.busca, self.contadores, self.lista, self.frota.quadro, self.relatorio.quadro):
+            peca.pack_forget()
+        if pagina == "frota":
+            self.frota.mostrar()
+            self.frota.quadro.pack(fill="both", expand=True, pady=(14, 0))
+        elif pagina == "relatorio":
+            self.relatorio.mostrar()
+            self.relatorio.quadro.pack(fill="both", expand=True, pady=(14, 0))
+        else:
+            if pagina == "cargas":
+                self.contadores.pack(fill="x", pady=(12, 4), after=self.faixa_alerta if self.faixa_alerta.winfo_manager() else self.faixa_sefaz)
+            else:
+                self.b_limpar.pack(side="right", padx=(0, 8))
+                self.busca.pack(fill="x", pady=(12, 0))
+            self.lista.pack(fill="both", expand=True, pady=(8, 0))
+        self.atualizar()
+
+    def frota_mudou(self):
+        self.aviso = "Caminhões e motoristas: lista salva."
+        self.conferir()  # empresa e cavalo das cargas podem ter mudado
+        self.atualizar()
+
+    def avisar(self, titulo, texto, som, celular):
+        vigia.avisar(titulo, texto, som)
+        avisos.celular(self.base, celular, som == CHAMANDO)
+
+    def precisa(self):
+        """{chave: frase} do que esta parado esperando a pessoa e nao tem outro aviso no celular."""
+        r, auto = {}, limite_xml(self.base) is not None
+        if self.vigia_ligado() and vigia.ler_json(self.base / "Programa" / "vigia_agora.json", {}).get("login"):
+            r["login"] = "Login necessário no Fast Delivery. Novas cargas não serão exibidas até o acesso."
+        for n, (c, (codigo, _, falta)) in self.todas.items():
+            if self.gw is not None and self.gw[0] == n:
+                continue
+            if codigo == "frete":
+                falta, hora = vigia.sem_frete(c)[0], vigia.liberada_as(self.base, n)
+                prazo = f" Liberação às {hora:%H:%M}." if hora > datetime.now() else ""
+                r[n, codigo] = f"Carga {n}: " + (f"{falta[0].lower()}{falta[1:]}. Corrija para liberar a emissão.{prazo}" if falta else "frete a verificar.")
+            elif codigo == "semxml" and c["avisei"]:
+                r[n, codigo] = f"Carga {n}: XMLs não disponíveis no Fast Delivery. Solicite pela Central."
+            elif codigo == "baixar":
+                r[n, codigo] = f"Carga {n}: " + ("XML da nota principal pendente." if falta else "XMLs pendentes.")
+            elif codigo == "pronta" and not self.presa(n) and (not (auto and c["Empresa"] in emitir.SOZINHAS) or vigia.antiga(self.base, n)):
+                r[n, codigo] = f"Carga {n}: liberada para emissão. Clique em Emitir na Central."
+        return r
+
+    def dar_sinal(self):
+        """A cada 15 minutos renova a mensagem agendada de Central parada. Se falhar, tenta em 2 minutos."""
+        cfg = avisos.ler(self.base)
+        if not cfg.get("celular") or not cfg.get("canal"):
+            self.sinal_em = 0
+            return
+        if time.time() < self.sinal_em:
+            return
+        self.sinal_em = time.time() + avisos.RENOVAR
+
+        def trabalho():
+            try:
+                avisos.sinal(cfg["canal"])
+            except Exception:
+                self.sinal_em = time.time() + 120
+
+        threading.Thread(target=trabalho, daemon=True).start()
+
+    def resumo_do_dia(self, agora=None):
+        """So quantidades: o canal do celular e publico."""
+        agora = agora or datetime.now()
+        desde = (agora - timedelta(hours=24)).isoformat()
+        feitas = sum(historico.quando(r) >= desde for r in self.hist.values())
+        nomes = {"sefaz": "aguardando SEFAZ", "atencao": "com ação necessária", "baixar": "com XML pendente", "pronta": "para emitir", "aguarde": "aguardando liberação"}
+        conta = dict.fromkeys(nomes, 0)
+        for n, (c, (codigo, _, _)) in self.todas.items():
+            if codigo != "feita":
+                conta["sefaz" if codigo == "parada" and emissao(self.base, n).get("sefaz") else {"parada": "atencao", "frete": "atencao", "semxml": "atencao", "cancelada": "atencao", "lendo": "aguarde"}.get(codigo, codigo)] += 1
+        pendentes = ", ".join(f"{q} {nomes[k]}" for k, q in conta.items() if q)
+        envios = sum(s[0] == "feita" and self.envio(n, c)[0] in ("falta", "incerto") for n, (c, s) in self.todas.items())
+        plural = lambda q, um, varios: f"{q} {um if q == 1 else varios}"
+        return (f"Últimas 24 horas: {plural(feitas, 'carga emitida', 'cargas emitidas') if feitas else 'nenhuma carga emitida'}. "
+                + (f"Pendentes: {pendentes}." if pendentes else "Nenhuma pendência.")
+                + (f" {plural(envios, 'envio ao WhatsApp pendente', 'envios ao WhatsApp pendentes')}." if envios else "")
+                + (" Emissões automáticas pausadas." if pausada(self.base) else ""))
+
+    def mandar_resumo(self, agora=None):
+        """Uma vez por dia, na hora escolhida em Avisos. Se a Central estava ocupada ou fechada, ainda vai ate 2 horas depois, mesmo passando da meia-noite."""
+        cfg, agora = avisos.ler(self.base), agora or datetime.now()
+        hora = cfg.get("resumo", avisos.RESUMO)
+        if not (cfg.get("celular") and cfg.get("canal") and hora):
+            return
+        marcado = datetime.combine(agora.date(), datetime.strptime(hora, "%H:%M").time())
+        marcado -= timedelta(days=marcado > agora)
+        dia = marcado.date().isoformat()
+        if agora - marcado < timedelta(hours=2) and cfg.get("resumo_em", "") < dia:
+            avisos.guardar(self.base, resumo_em=dia)
+            avisos.celular(self.base, self.resumo_do_dia(agora))
+
+    def chamar_no_celular(self):
+        """Avisa uma vez cada coisa que continua parada por 2 minutos."""
+        agora, lista = time.time(), self.precisa()
+        self.parado = {k: self.parado.get(k, agora) for k in lista}
+        self.chamei &= set(lista) | {k for k in self.chamei if k != "login"}  # o login pode cair de novo
+        cfg = avisos.ler(self.base)
+        if not cfg.get("celular") or not cfg.get("canal"):
+            return
+        for k, frase in lista.items():
+            if k in self.chamei or agora - self.parado[k] < PARADO:
+                continue
+            self.chamei.add(k)
+            if k != "login":
+                n, codigo = k
+                if codigo in emissao(self.base, n).get("celular", []):
+                    continue  # ja avisei antes de a Central fechar
+                emitir.anotar(self.base, n, celular=[*emissao(self.base, n).get("celular", []), codigo])
+            avisos.celular(self.base, frase, True)
+
+    # ---------------------------------------------------------- vigia
+    def _ligar_vigia(self):
+        python = Path(sys.executable).with_name("python.exe")
+        subprocess.Popen([str(python), str(PROGRAMA / "vigia.py"), "--base", str(self.base)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+
+    def religar(self):
+        """Vigia caiu (internet, janela do navegador fechada): liga de novo 1 minuto depois. 5 vezes em 1 hora = desiste e avisa."""
+        agora = time.time()
+        if self.vigia_ligado():
+            self.caiu = None
+        elif self.caiu is None:
+            self.caiu = agora
+        elif agora - self.caiu >= 60:
+            self.religadas = [t for t in self.religadas if agora - t < 3600]
+            if len(self.religadas) < 5:
+                self.religadas.append(agora)
+                self.caiu = agora
+                vigia.registrar(self.base, "O vigia tinha parado. A Central ligou de novo.")
+                self.aviso = f"Monitoramento reiniciado às {datetime.now():%H:%M}."
+                self.ligar_fn()
+            elif self.caiu != float("inf"):
+                self.caiu = float("inf")  # avisa uma vez so
+                self.avisar("Monitoramento interrompido", "Novas cargas não estão sendo exibidas. Verifique a Central.", CHAMANDO, "Monitoramento interrompido. Novas cargas não estão sendo exibidas. Verifique a Central.")
+
+    def verificar_agora(self):
+        if not self.vigia_ligado():
+            self.ligar_fn()
+            self.aviso = "Ativando o monitoramento..."
+        else:
+            (self.base / "Programa" / vigia.VERIFICAR).touch()
+            self.aviso = "Atualizando as cargas do Fast Delivery..."
+            self.conferir()
+        self.luz_do_vigia()
+
+    def luz_do_vigia(self):
+        e = vigia.ler_json(self.base / "Programa" / "vigia_agora.json", {})
+        if not self.vigia_ligado():
+            texto, tom = "Monitoramento desativado. Novas cargas não serão exibidas.", "vermelho"
+        elif e.get("login"):
+            texto, tom = f"Login necessário no Fast Delivery: {' e '.join(e['login'])}. Acesse pela janela do navegador ou cadastre a conta em Contas.", "vermelho"
+        elif e.get("falhou"):
+            texto, tom = f"Falha ao consultar o Fast Delivery ({' e '.join(e['falhou'])})  •  Última tentativa: {e.get('hora', '')}  •  Nova tentativa em 2 minutos", "amarelo"
+        elif e.get("hora"):
+            texto, tom = f"Monitoramento ativo  •  Última atualização: {e['hora']}  •  Emissão automática {'desativada' if limite_xml(self.base) is None else 'ativada'}", "verde"
+        else:
+            texto, tom = "Monitoramento ativo  •  Consultando o Fast Delivery...", "verde"
+        if pausada(self.base):
+            texto, tom = f"Emissões pausadas desde {pausada(self.base)[11:16]}  •  " + (f"Última atualização: {e['hora']}" if tom == "verde" and e.get("hora") else texto), tom if tom == "vermelho" else "amarelo"
+        self.por(self.b_pausa, text="Retomar emissões" if pausada(self.base) else "Pausar emissões")
+        fundo, letra = v.TONS[tom]
+        self.por(self.faixa, fg_color=fundo)
+        self.por(self.luz, text=texto, text_color=letra)
+        if tom == "vermelho" and e.get("login") and self.vigia_ligado():
+            self.b_login.pack(side="right", padx=8)
+        else:
+            self.b_login.pack_forget()
+        self.por(self.b_vigia, text="Atualizar" if self.vigia_ligado() else "Ativar monitoramento")
+
+    def pausar(self):
+        """Pausar vale ate a pessoa voltar, mesmo fechando a Central. A emissao que ja comecou vai ate o fim."""
+        arq = self.base / "Programa" / "vigia.json"
+        agora = "" if pausada(self.base) else datetime.now().isoformat(timespec="seconds")
+        vigia.gravar(arq, json.dumps({**vigia.ler_json(arq, {}), "pausada": agora}, ensure_ascii=False))
+        self.aviso = "Emissões retomadas." if not agora else "Emissões pausadas." if self.gw is None else "Emissões pausadas. A emissão em andamento será concluída."
+        self.atualizar()
+
+    def pode_emitir(self):
+        return not pausada(self.base) or messagebox.askyesno("Emissões pausadas", "As emissões estão pausadas.\n\nDeseja emitir somente esta carga?", parent=self.raiz)
+
+    # ---------------------------------------------------------- SEFAZ
+    def esperando(self):
+        """Cargas com o CT-e parado so porque a SEFAZ caiu."""
+        return [n for n in sorted(self.todas, key=int) if self.todas[n][1][0] == "parada" and emissao(self.base, n).get("sefaz")]
+
+    def ver_portal(self):
+        """Olha o portal da SEFAZ a cada 5 minutos, sem travar a tela."""
+        if self.lido is not None:
+            (estado, svc), self.lido, self.olhou = self.lido, None, True
+            antes, agora = self.portal.get("estado"), datetime.now().isoformat(timespec="seconds")
+            if estado is None:
+                self.portal = {**self.portal, "falhou": agora}
+            else:
+                self.portal = {"estado": estado, "desde": self.portal["desde"] if estado == antes else agora, "visto": agora, "svc": svc}
+                vigia.gravar(self.base / "Programa" / "sefaz.json", json.dumps(self.portal, ensure_ascii=False))
+                if estado == "fora" and antes not in (None, "fora") and not self.esperando():  # a carga parada ja avisou
+                    self.avisar("SEFAZ indisponível", "As emissões automáticas serão retomadas quando o serviço for restabelecido.", None, "SEFAZ indisponível. As emissões automáticas serão retomadas quando o serviço for restabelecido.")
+                elif antes == "fora" and estado != "fora":
+                    self.avisar("SEFAZ restabelecida", "As emissões estão pausadas. Clique em Retomar emissões." if pausada(self.base) else "Retomando as emissões pendentes." if self.esperando() else "Emissões liberadas.", PRONTO, "SEFAZ restabelecida." + (" As emissões estão pausadas na Central." if pausada(self.base) else ""))
+                    for n in self.esperando():
+                        emitir.anotar(self.base, n, sefaz=agora, **({"primeiro": agora} if emissao(self.base, n).get("primeiro") else {}))
+        if time.time() - self.olhei >= OLHAR_SEFAZ:
+            self.olhei = time.time()
+
+            def olhar():
+                self.lido = emitir.ler_sefaz()
+
+            threading.Thread(target=olhar, daemon=True).start()
+
+    def estado_sefaz(self):
+        """O que o portal diz agora, ou None se a ultima olhada falhou."""
+        return None if self.portal.get("falhou") else self.portal.get("estado")
+
+    def luz_da_sefaz(self):
+        p, hora = self.portal, lambda campo: self.portal[campo][11:16]
+        estado = self.estado_sefaz()
+        if p.get("falhou"):
+            texto, tom = f"Não foi possível consultar a SEFAZ  •  Última tentativa: {hora('falhou')}" + (f"  •  Último status: {'indisponível' if p['estado'] == 'fora' else 'disponível'} às {hora('visto')}" if p.get("visto") else ""), "cinza"
+        elif estado == "fora":
+            texto, tom = f"SEFAZ indisponível  •  Última atualização: {hora('visto')}\nAs emissões automáticas serão retomadas quando o serviço for restabelecido.", "vermelho"
+        elif estado == "instavel":
+            texto, tom = f"SEFAZ instável  •  Última atualização: {hora('visto')}", "amarelo"
+        elif estado:
+            texto, tom = f"SEFAZ disponível  •  Última atualização: {hora('visto')}", "verde"
+        else:
+            texto, tom = "Consultando a SEFAZ...", "cinza"
+        self.por(self.faixa_sefaz, fg_color=v.TONS[tom][0])
+        self.por(self.luz_sefaz, text=texto, text_color=v.TONS[tom][1])
+
+    # ---------------------------------------------------------- conferir
+    def conferir(self):
+        """Roda o Conferir XMLs sem travar a janela."""
+        if self.conferindo:
+            return
+        self.conferindo, self.resultado = True, None
+
+        def trabalho():
+            try:
+                if self.limpar_ja:
+                    self.limpar_ja = False
+                    limpeza.limpar(self.base, tudo=True)
+                self.conferir_fn()
+                self.resultado = ""
+            except Exception as e:
+                self.resultado = f"Não foi possível conferir os XMLs: {str(e).splitlines()[0][:120]}"
+
+        threading.Thread(target=trabalho, daemon=True).start()
+
+    def ciclo(self):
+        """A cada 2 segundos: ve o que chegou e atualiza a tela. Um erro numa volta nao para as proximas."""
+        try:
+            self.volta()
+        finally:
+            self.raiz.after(2000, self.ciclo)
+
+    def volta(self):
+        if self.conferindo and self.resultado is not None:
+            self.conferindo = False
+            if self.resultado or self.aviso.startswith(("XML recebido", "Não foi possível conferir")):
+                self.aviso = self.resultado or "XML vinculado à carga."
+        janela_aberta = self.todos is not None and self.todos.winfo_exists()
+        if not self.conferindo and not janela_aberta:
+            faltam = {k for c in self.resumo for k in (c.get("Faltam") or [])}
+            chegou = (faltam - self.tentadas) & self.baixados.chaves() if faltam else set()
+            if chegou:
+                self.tentadas |= chegou  # um XML recusado nao fica sendo conferido sem parar
+                self.aviso = f"XML recebido: nota {', '.join(str(int(k[25:34])) for k in sorted(chegou))}. Vinculando à carga..."
+                self.conferir()
+        if self.gw is not None and self.gw[1].poll() is not None:
+            numero, janela, auto = *self.gw, self.auto
+            codigo = janela.returncode
+            self.gw, self.auto = None, False
+            e = emissao(self.base, numero)
+            if auto and e.get("etapa") != "pronto" and not e.get("aviso"):
+                e = emitir.anotar(self.base, numero, aviso="emissão interrompida inesperadamente. Verifique no GW o que já foi concluído")
+            if numero == COMPLEMENTAR:
+                self.aviso = "CT-e autorizado. DACTE salvo na pasta da placa." if codigo == 0 else "O CT-e complementar não foi concluído."
+                if not na_frente():
+                    self.avisar("CT-e complementar", self.aviso, PRONTO if codigo == 0 else CHAMANDO, self.aviso)
+            elif e.get("etapa") == "pronto":
+                gravar_feitas(self.base, ler_feitas(self.base) | {numero})
+                if zap.ligado(self.base) and not e.get("whatsapp") and not e.get("zap"):
+                    emitir.anotar(self.base, numero, zap="fila")
+                fora = f" {len(e['fora'])} notas de outro CNPJ não foram incluídas." if e.get("fora") else ""
+                self.aviso = f"Carga {numero}: CT-e {e.get('cte', '')} e MDF-e autorizados. " + (e.get("aviso") or ("Enviando os PDFs ao WhatsApp." if zap.ligado(self.base) else "PDFs salvos.")) + fora
+                if auto or not na_frente():
+                    self.avisar("Carga emitida", self.aviso, PRONTO, f"Carga {numero}: CT-e e MDF-e autorizados" + (f". Atenção: {avisos.motivo(e['aviso'])}." if e.get("aviso") else "."))
+                if auto and not e.get("aviso"):
+                    janela.janela.destroy()
+                for n in self.esperando():  # a SEFAZ respondeu: as outras podem ir
+                    if n != numero:
+                        emitir.anotar(self.base, n, sefaz=emitir.daqui_a(0))
+            elif e.get("sefaz"):
+                self.aviso = f"Carga {numero}: SEFAZ indisponível. Nova tentativa às {e['sefaz'][11:16]}."
+                for n in self.esperando():  # esta serviu de teste: as outras esperam a proxima vez
+                    if n != numero and emissao(self.base, n)["sefaz"] < e["sefaz"]:
+                        emitir.anotar(self.base, n, sefaz=e["sefaz"])
+                if not e.get("sefaz_avisei"):  # um aviso so, nao um a cada tentativa
+                    emitir.anotar(self.base, numero, sefaz_avisei=True)
+                    self.avisar("SEFAZ indisponível", f"Carga {numero}: o CT-e está salvo e será transmitido automaticamente.", None, f"Carga {numero}: SEFAZ indisponível. O CT-e será transmitido automaticamente.")
+                janela.janela.destroy()
+            elif codigo != 0:
+                self.aviso = f"Carga {numero}: emissão interrompida. Clique na carga para ver o motivo."
+                if auto or not na_frente():
+                    self.avisar("Ação necessária", f"Carga {numero}: {e.get('aviso') or 'emissão interrompida'}", CHAMANDO, f"Carga {numero}: {avisos.motivo(e.get('aviso'))}.")
+            elif numero not in ler_feitas(self.base) and messagebox.askyesno(
+                    "CT-e da carga " + numero, f"O CT-e da carga {numero} foi salvo e transmitido?\n\nSim: a carga vai para Emitidas.\nNão: continua em Cargas.", parent=self.raiz):
+                gravar_feitas(self.base, ler_feitas(self.base) | {numero})
+        self.religar()
+        self.ver_coladas()
+        self.ver_portal()
+        self.atualizar()
+        self.tentar_sefaz()
+        self.sozinha()
+        self.ver_zap()
+        self.chamar_no_celular()
+        self.dar_sinal()
+        self.mandar_resumo()
+        self.cuidar()
+
+    def tentar_sefaz(self):
+        """Cargas paradas porque a SEFAZ caiu: com ela fora no portal, espera. Senao tenta UMA na hora marcada; as outras dependem do resultado dela."""
+        if self.gw is not None or self.conferindo or not self.olhou or pausada(self.base):
+            return
+        agora = datetime.now().isoformat(timespec="seconds")
+        vez = [n for n in self.esperando() if not self.presa(n) and emissao(self.base, n)["sefaz"] <= agora and emitir.vigia_em_dia(self.base, self.todas[n][0]["Empresa"])]
+        if not vez:
+            return
+        if self.estado_sefaz() == "fora":
+            for n in vez:
+                emitir.anotar(self.base, n, sefaz=emitir.daqui_a(5))
+            self.aviso = ""
+        else:  # a que tentou ha mais tempo, para uma carga com outro problema nao segurar a fila
+            self.emitir(min(vez, key=lambda n: (not self.furou(n), emissao(self.base, n).get("auto", ""), int(n))), auto=True)
+
+    def furou(self, n):
+        """A pessoa clicou em Esta primeiro e ela ainda nao foi tentada depois disso?"""
+        e = emissao(self.base, n)
+        return e.get("primeiro", "") > e.get("auto", "")
+
+    def na_fila(self):
+        """Cargas que a Central vai emitir sozinha: as paradas pela SEFAZ e, com a automatica ligada, as prontas ou quase."""
+        auto = limite_xml(self.base) is not None
+        return [n for n, (c, s) in self.todas.items() if not self.presa(n) and (s[0] == "parada" and emissao(self.base, n).get("sefaz")
+                or auto and s[0] in ("pronta", "aguarde") and c["Empresa"] in emitir.SOZINHAS and not emissao(self.base, n).get("auto") and not vigia.antiga(self.base, n))]
+
+    # ---------------------------------------------------------- cancelada depois de emitida
+    def ver_canceladas(self):
+        """Cliente cancelou no Fast Delivery uma carga que ja tem CT-e: avisa na hora e segura a emissao seguinte do caminhao."""
+        canceladas, tudo = vigia.ler_canceladas(self.base), self.desfazer
+        fica = {n: x for n, x in tudo.items() if n in canceladas}  # voltou a valer: nada a desfazer
+        novas = [n for n in sorted(canceladas - fica.keys(), key=int) if not (self.gw is not None and self.gw[0] == n) and vigia.emitida(self.base, n)]
+        for n in novas:
+            e, c = emissao(self.base, n), (self.todas.get(n) or (None,))[0]
+            x = fica[n] = {**dados_da_cancelada(self.base, n, c, self.hist.get(n)), "em": datetime.now().isoformat(timespec="seconds"), "resolvida": ""}
+            x.update({k: e.get(k) or x[k] for k in ("cte", "mdfe", "cte_em", "mdfe_em")})
+        if fica != tudo:
+            self.desfazer = fica
+            vigia.gravar(arquivo_desfazer(self.base), json.dumps(fica, ensure_ascii=False, indent=1))
+        for n in novas:
+            vigia.registrar(self.base, f"Carga {n}: cancelada no Fast Delivery depois de emitida.")
+            if emissao(self.base, n).get("zap") == "fila":
+                emitir.anotar(self.base, n, zap="")  # PDF de carga cancelada nao vai para o grupo
+            self.avisar("Carga cancelada após a emissão", f"Carga {n} ({fica[n]['placa']}). {self.o_que_cancelar(n)}", CHAMANDO, f"Carga {n}: cancelada no Fast Delivery após a emissão. Verifique o cancelamento do CT-e e do MDF-e no GW.")
+
+    def o_que_cancelar(self, n):
+        x, e = self.desfazer[n], emissao(self.base, n)
+        if x["mdfe"] and x["cte"]:
+            return f"Cancele no GW o MDF-e {x['mdfe']} e, em seguida, o CT-e {x['cte']}."
+        return f"Verifique no GW {('o CT-e ' + x['cte']) if x['cte'] else 'o CT-e'} e o MDF-e desta carga."
+
+    def presa(self, n):
+        """Numero da carga cancelada e ainda nao resolvida do mesmo caminhao, ou com notas em comum. Vazio se nao houver."""
+        abertas = {a: x for a, x in self.desfazer.items() if not x["resolvida"] and a != n}
+        if not abertas or n not in self.todas:
+            return ""
+        placa, chaves = self.todas[n][0]["Placa"], set(chaves_da_carga(self.base, n))
+        return next((a for a, x in abertas.items() if x["placa"] == placa or chaves & set(x["chaves"])), "")
+
+    def resolver(self):
+        n = self.escolhida()
+        if messagebox.askyesno("Carga cancelada", f"O CT-e e o MDF-e da carga {n} já foram cancelados no GW?\n\nAs emissões automáticas deste caminhão serão retomadas.", parent=self.raiz):
+            self.desfazer[n]["resolvida"] = datetime.now().isoformat(timespec="seconds")
+            vigia.gravar(arquivo_desfazer(self.base), json.dumps(self.desfazer, ensure_ascii=False, indent=1))
+            self.aviso = f"Carga {n}: cancelamento confirmado."
+            self.atualizar()
+
+    def primeiro(self):
+        n = self.escolhida()
+        for x in self.na_fila():
+            if x != n and emissao(self.base, x).get("primeiro"):
+                emitir.anotar(self.base, x, primeiro="")
+        emitir.anotar(self.base, n, primeiro=datetime.now().isoformat(timespec="seconds"))
+        self.aviso = f"Carga {n}: prioridade definida."
+        self.atualizar()
+
+    # ---------------------------------------------------------- WhatsApp sozinho
+    def retomar_zap(self):
+        """A Central fechou no meio de um envio: o que ainda nao tinha saido volta para a fila; o que pode ter saido fica com a pessoa."""
+        for p in (self.base / "Programa" / "emissao").glob("*.json"):
+            z = vigia.ler_json(p, {}).get("zap")
+            if z in ("enviando", "pedi"):
+                emitir.anotar(self.base, p.stem, zap="fila" if z == "enviando" else "incerto")
+
+    def rodar_zap(self, *args):
+        return subprocess.Popen([str(Path(sys.executable).with_name("python.exe")), str(PROGRAMA / "zap.py"), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+
+    @staticmethod
+    def resposta_zap(proc):
+        try:
+            return json.loads((proc.stdout.read() or "").strip().splitlines()[-1])
+        except (IndexError, ValueError):
+            return {"ok": False, "erro": "falha no envio"}
+
+    def ver_zap(self):
+        """Manda uma carga de cada vez no grupo. Falhou: tenta so uma vez e deixa com a pessoa, pelo botao de sempre."""
+        if self.ensaio is not None:
+            if self.ensaio.poll() is not None:
+                r, self.ensaio = self.resposta_zap(self.ensaio), None
+                self.fim_do_ensaio(r)
+            return
+        if self.zap is not None:
+            n, proc = self.zap
+            if proc.poll() is None:
+                return
+            self.zap, r = None, self.resposta_zap(proc)
+            if r["ok"]:
+                self.aviso = f"Carga {n}: PDFs enviados ao WhatsApp."
+            else:
+                if emissao(self.base, n).get("zap") in ("enviando", "pedi"):  # o programa morreu sem dizer o que houve
+                    emitir.anotar(self.base, n, zap="incerto" if emissao(self.base, n)["zap"] == "pedi" else "falhou")
+                incerto = emissao(self.base, n).get("zap") == "incerto"
+                motivo = "envio ao WhatsApp não confirmado. Verifique o grupo antes de reenviar" if incerto else f"PDFs não enviados ao WhatsApp: {r['erro']}"
+                self.aviso = f"Carga {n}: {motivo}."
+                self.avisar("WhatsApp", self.aviso, CHAMANDO, f"Carga {n}: " + ("envio ao WhatsApp não confirmado. Verifique o grupo antes de reenviar." if incerto else re.sub(r' "[^"]*"', "", f"PDFs não enviados ao WhatsApp: {r['erro']}.")))
+            return
+        if not zap.ligado(self.base):
+            return
+        for n in sorted((n for n in self.todas if n not in self.desfazer and emissao(self.base, n).get("zap") == "fila"), key=int):
+            if not self.envio(n, self.todas[n][0])[1]:
+                emitir.anotar(self.base, n, zap="falhou")  # faltou um PDF: fica no botao de sempre
+                continue
+            emitir.anotar(self.base, n, zap="enviando")
+            self.zap = (n, self.rodar_zap("enviar", n))
+            self.aviso = f"Carga {n}: enviando ao WhatsApp. Não feche a janela do navegador."
+            return
+
+    def whats_auto(self):
+        """So o nome do grupo e o liga e desliga (pedido do usuario em 11/12/2026). Ligar conecta, confere o grupo e para antes de enviar."""
+        if self.j_zap is not None and self.j_zap.winfo_exists():
+            self.j_zap.lift()
+            return
+        j = self.j_zap = v.janela(self.raiz, "WhatsApp")
+        v.texto(j, "WhatsApp", 20, True).pack(fill="x", padx=24, pady=(20, 12))
+        q = ctk.CTkFrame(j, fg_color=v.CARTAO, corner_radius=12, border_width=1, border_color=v.BORDA)
+        q.pack(fill="x", padx=24, pady=(0, 24))
+        v.texto(q, "Nome do grupo", 13, True).pack(fill="x", padx=16, pady=(16, 6))
+        self.e_grupo = ctk.CTkEntry(q, width=400, height=38, font=v.fonte(14), fg_color=v.CAMPO, border_color=v.BORDA, text_color=v.TEXTO, border_width=1)
+        self.e_grupo.insert(0, zap.ler(self.base).get("grupo", ""))
+        self.e_grupo.pack(fill="x", padx=16)
+        self.e_grupo.bind("<KeyRelease>", self.grupo_mudou)
+        self.s_zap = ctk.CTkSwitch(q, text="Envio automático", font=v.fonte(14), text_color=v.TEXTO, progress_color=v.ACAO, command=self.ligar_zap)
+        self.s_zap.pack(anchor="w", padx=16, pady=16)
+        if zap.ligado(self.base):
+            self.s_zap.select()
+        self.t_zap = v.texto(q, "", 13, wraplength=400)  # so aparece com algo para dizer
+        if self.ensaio is not None:
+            self.testando(True)
+
+    def dizer_zap(self, texto, tom="cinza"):
+        if self.j_zap is not None and self.j_zap.winfo_exists():
+            self.t_zap.configure(text=texto, text_color=v.TONS[tom][1])
+            self.t_zap.pack(fill="x", padx=16, pady=(0, 16)) if texto else self.t_zap.pack_forget()
+
+    def testando(self, sim):
+        """Enquanto confere o grupo, a tela espera."""
+        if self.j_zap is not None and self.j_zap.winfo_exists():
+            self.s_zap.select() if sim or zap.ligado(self.base) else self.s_zap.deselect()
+            for peca in (self.e_grupo, self.s_zap):
+                peca.configure(state="disabled" if sim else "normal")
+            self.dizer_zap("Verificando o grupo..." if sim else "")
+
+    def grupo_mudou(self, evento=None):
+        """Outro nome no campo: desliga, para nao continuar mandando no grupo antigo."""
+        if self.s_zap.get() and self.ensaio is None and self.e_grupo.get().strip() != zap.ler(self.base).get("grupo"):
+            self.s_zap.deselect()
+            zap.guardar(self.base, ligado=False)
+
+    def ligar_zap(self):
+        grupo = self.e_grupo.get().strip()
+        self.dizer_zap("")
+        if not self.s_zap.get():
+            zap.guardar(self.base, ligado=False)
+        elif not grupo or self.zap is not None:
+            self.s_zap.deselect()
+            self.dizer_zap("Informe o nome do grupo." if not grupo else "Aguarde o envio em andamento.", "vermelho")
+        else:  # confere sempre: o celular pode ter desconectado
+            antes = zap.ler(self.base)
+            zap.guardar(self.base, grupo=grupo, aprovado=antes.get("aprovado", "") if antes.get("aprovado") == grupo else "", ligado=False)
+            self.ensaio = self.rodar_zap("ensaio")
+            self.testando(True)
+
+    def fim_do_ensaio(self, r):
+        erro = "" if r["ok"] else f"Não foi possível ativar: {r['erro']}."
+        if r["ok"]:
+            certo = zap.ler(self.base).get("aprovado") == r["grupo"]  # so pergunta na primeira vez de cada grupo
+            pai = self.j_zap if self.j_zap is not None and self.j_zap.winfo_exists() else self.raiz
+            certo = certo or messagebox.askyesno("Confirmar grupo", f"{r['grupo']}\n{r.get('pessoas', '')[:300]}\n\nEnviar os PDFs neste grupo?", parent=pai)
+            zap.guardar(self.base, aprovado=r["grupo"] if certo else "", ligado=certo)
+        self.testando(False)
+        self.dizer_zap(erro, "vermelho")
+
+    # ---------------------------------------------------------- lembretes e copia
+    def cuidar(self):
+        """De hora em hora: certificado, MDF-e esquecido e a copia de seguranca do dia."""
+        if self.alertei and time.time() - self.alertei < 3600:
+            return
+        self.alertei = time.time()
+        lista, hoje = avisos.alertas(self.base), datetime.now().date().isoformat()
+        texto = "\n".join(t for _, t in lista)
+        self.por(self.luz_alerta, text=texto)
+        if texto:
+            self.faixa_alerta.pack(fill="x", pady=(6, 0), after=self.faixa_sefaz)
+        else:
+            self.faixa_alerta.pack_forget()
+        ja = avisos.ler(self.base).get("avisou", {})
+        novos = {k: t for k, t in lista if ja.get(k) != hoje}
+        if novos:
+            avisos.guardar(self.base, avisou={**ja, **dict.fromkeys(novos, hoje)})
+            self.avisar("Lembrete", " ".join(novos.values()), CHAMANDO, "Lembrete: " + " e ".join("certificado digital próximo do vencimento" if k.startswith("cert") else "cópia de segurança externa desatualizada" if k == "copia" else "MDF-e em aberto há dias" for k in novos) + ". Veja na Central.")
+        primeira, self.copiei = self.copiei != hoje, hoje
+
+        def copiar():
+            if primeira:
+                try:
+                    historico.copiar(self.base)
+                except OSError:
+                    vigia.registrar(self.base, "Não consegui fazer a cópia de segurança de hoje.")
+            try:
+                historico.levar(self.base)  # de hora em hora, na pasta escolhida pela pessoa
+            except OSError:
+                if primeira:  # pendrive fora: o lembrete aparece depois de alguns dias
+                    vigia.registrar(self.base, "Não consegui gravar a cópia de segurança externa.")
+
+        threading.Thread(target=copiar, daemon=True).start()
+
+    def abrir_copia(self):
+        if self.j_copia is not None and self.j_copia.winfo_exists():
+            self.j_copia.lift()
+            return
+        self.j_copia = v.janela(self.raiz, "Cópia de segurança")
+
+        def mudou():
+            self.alertei = 0  # tira ou poe a faixa de lembrete
+
+        self.f_copia = historico.JanelaCopia(self.j_copia, self.base, mudou)
+
+    def abrir_avisos(self):
+        if self.j_avisos is not None and self.j_avisos.winfo_exists():
+            self.j_avisos.lift()
+            return
+        self.j_avisos = v.janela(self.raiz, "Avisos")
+
+        def salvou():
+            self.alertei, self.aviso = 0, "Avisos salvos."
+
+        self.f_avisos = avisos.Janela(self.j_avisos, self.base, salvou)
+
+    def sozinha(self):
+        """Emissao automatica: a proxima carga liberada comeca sozinha; com XML demais faltando, abre a pagina de baixar."""
+        if limite_xml(self.base) is None or self.gw is not None or self.conferindo or not self.vigia_ligado():
+            return
+        estado = self.estado_sefaz()
+        segura = not self.olhou or pausada(self.base) or estado == "fora" or estado is None and any(not self.presa(x) for x in self.esperando())  # com a SEFAZ caida, carga nova espera o teste
+        for n in sorted(self.todas, key=lambda n: (not self.furou(n), int(n))):  # a escolhida pela pessoa, depois a mais antiga
+            c, (codigo, _, falta) = self.todas[n]
+            e = emissao(self.base, n)
+            if codigo in ("pronta", "baixar") and vigia.antiga(self.base, n) or codigo == "pronta" and self.presa(n):
+                continue  # quem decide e a pessoa
+            if codigo == "pronta" and not segura and not e.get("auto") and c["Empresa"] in emitir.SOZINHAS and emitir.vigia_em_dia(self.base, c["Empresa"]):
+                self.emitir(n, auto=True)
+                return
+            if codigo == "baixar" and not e.get("baixar") and not (self.todos is not None and self.todos.winfo_exists()):
+                emitir.anotar(self.base, n, baixar=datetime.now().isoformat(timespec="seconds"))  # abre uma vez so
+                minhas = {x["chave"] for x in notas_principais(self.base, n)}
+                chaves = [k for k in c["Faltam"] if k in minhas]
+                if falta and len(chaves) <= limite_xml(self.base):
+                    chaves = [falta]  # as outras podem faltar
+                    vigia.avisar("XML pendente", f"Carga {n} ({c['Placa']}): baixe o XML da nota {int(falta[25:34])}.")
+                else:
+                    vigia.avisar("XMLs pendentes", f"Carga {n} ({c['Placa']}): {len(chaves)} XMLs para baixar.")
+                self.abrir_baixar(n, chaves)
+                return
+
+    # ---------------------------------------------------------- tela
+    def atualizar(self):
+        # se o arquivo estiver sendo gravado neste instante, fica com o que ja tinha
+        self.resumo = vigia.ler_json(self.base / "Programa" / "resumo.json", self.resumo)
+        feitas, limite = ler_feitas(self.base), limite_xml(self.base)
+        todas = self.todas = {}
+        for c in self.resumo:
+            try:
+                todas[str(c["Carga"])] = (c, situacao(c, self.base, feitas, limite=limite))
+            except OSError:
+                continue
+        for n, x in vigia.ler_json(vigia.arquivo_sem_xml(self.base), {}).items():  # o Fast Delivery mostra a carga, mas sem as chaves
+            if n not in todas:
+                todas[n] = ({"Carga": n, "Placa": x["placa"], "Motorista": x["motorista"], "Empresa": x["conta"], "Total": 0, "Tem": 0, "Faltam": [], "Frete": "VERIFICAR", "Avisos": [], "Lojas": x["lojas"], "avisei": x["avisei"]},
+                            ("semxml", "XMLs não disponíveis", None))
+        self.ver_canceladas()
+        for n, x in self.desfazer.items():
+            if not x["resolvida"]:
+                todas[n] = ({"Carga": n, "Placa": x["placa"], "Motorista": x["motorista"], "Empresa": x["empresa"], "Total": 0, "Tem": 0, "Faltam": [], "Frete": x["frete"] or "VERIFICAR", "Avisos": [], "Lojas": []},
+                            ("cancelada", "Cancelada após a emissão", None))
+        self.lembrar()
+        self.linhas = {n: x for n, x in todas.items() if (x[1][0] == "feita") == (self.pagina == "emitidas")}
+        busca = self.busca.get().strip() if self.pagina == "emitidas" else ""
+        if busca:  # procura em tudo o que ja foi emitido, mesmo o que a limpeza ja tirou da lista
+            self.linhas = {n: self.linhas.get(n) or (historico.como_carga(r), ("feita", "CT-e e MDF-e emitidos" if r["mdfe"] else "CT-e emitido", None)) for n, r in self.hist.items() if historico.combina(r, busca)}
+        for codigos, rotulo in self.numeros.items():
+            self.por(rotulo, text=str(sum(self.quadro(n, x[1]) in codigos for n, x in todas.items())))
+        falta = sum(x[1][0] == "feita" and self.envio(n, x[0])[0] in ("falta", "incerto") for n, x in todas.items())
+        self.por(self.t_emitidas, text="Emitidas" + (f"  ({falta} pendente{'s' * (falta != 1)})" if falta else ""))
+        ordem = sorted(self.linhas, key=lambda n: (ORDEM.index(self.linhas[n][1][0]), -int(n)))
+        if self.sel not in self.linhas:
+            self.sel = None  # nada abre sozinho (pedido do usuario em 11/12/2026)
+        self.mostrar(ordem)
+        self.luz_do_vigia()
+        self.luz_da_sefaz()
+        self.por(self.recado, text=self.aviso)
+
+    def lembrar(self):
+        """Guarda no historico as emitidas que ainda nao estao la, e tira a que a pessoa desmarcou."""
+        mudou = False
+        for n, (c, s) in self.todas.items():
+            e, r = emissao(self.base, n), self.hist.get(n)
+            if n in self.desfazer:
+                continue  # os documentos existem: continua no historico
+            if s[0] != "feita":
+                mudou = self.hist.pop(n, None) is not None or mudou
+            elif not r or any(r.get(k, "") != e.get(k, "") for k in ("cte", "mdfe", "whatsapp")):
+                self.hist[n], mudou = historico.registro(self.base, c, e), True
+        if mudou:
+            historico.gravar(self.base, self.hist)
+
+    def quadro(self, n, situ):
+        """Em qual dos quatro quadros de cima a carga conta."""
+        codigo, texto, falta = situ
+        if codigo == "parada" and texto in ("Aguardando SEFAZ", "Emissões pausadas"):
+            return "aguarde"  # tenta de novo sozinha: nao precisa da pessoa
+        if self.gw is not None and self.gw[0] == n and codigo != "feita":
+            return "pronta"  # esta sendo emitida: nao precisa da pessoa
+        return "baixar" if codigo == "aguarde" and falta else codigo
+
+    @staticmethod
+    def por(peca, **k):
+        """So mexe na peca se mudou, para a tela nao piscar."""
+        if any(peca.cget(c) != x for c, x in k.items()):
+            peca.configure(**k)
+
+    def escolhida(self):
+        return self.sel
+
+    def escolher(self, n):
+        if n in self.linhas:
+            self.sel = n
+            self.mostrar(self.ordem)
+
+    def clicar(self, n):
+        """Clique no cartao: abre, e clicando de novo fecha. O segundo clique de um clique duplo nao conta."""
+        if time.time() - self.cliquei < 0.5:
+            return
+        self.cliquei = time.time()
+        if n == self.sel:
+            self.sel = None
+            self.mostrar(self.ordem)
+        else:
+            self.escolher(n)
+
+    def mostrar(self, ordem):
+        """Um cartao por carga. So refaz o cartao que mudou."""
+        if self.sel is None:
+            self.acoes, self.detalhe = {}, ""
+        for n in [n for n in self.cartoes if n not in ordem]:
+            self.cartoes.pop(n)[0].destroy()
+        for n in ordem:
+            conteudo = self.conteudo(n)
+            if n not in self.cartoes:
+                q = ctk.CTkFrame(self.lista, fg_color=v.CARTAO, corner_radius=12, border_width=1, border_color=v.BORDA)
+                self.cartoes[n] = (q, None)
+            q, antes = self.cartoes[n]
+            if antes != conteudo:
+                self.cartoes[n] = (q, conteudo)
+                self.desenhar_cartao(q, n, conteudo)
+        if ordem != self.ordem or any(not self.cartoes[n][0].winfo_manager() for n in ordem):
+            for n in ordem:
+                self.cartoes[n][0].pack_forget()
+            for n in ordem:
+                self.cartoes[n][0].pack(fill="x", pady=(0, 10), padx=(0, 8))
+        self.ordem = ordem
+        if ordem:
+            self.vazio.pack_forget()
+        else:
+            self.por(self.vazio, text="Nenhum resultado encontrado." if self.pagina == "emitidas" and self.busca.get().strip() else "Nenhuma carga pendente." if self.pagina == "cargas"
+                     else "Nenhuma carga emitida.")
+            self.vazio.pack(pady=60)
+
+    def conteudo(self, n):
+        """Tudo o que o cartao mostra: (etiqueta, tom, linha de dados, avisos, botoes). So o escolhido tem avisos e botoes."""
+        c, (codigo, situ, falta) = self.linhas[n]
+        emitindo = self.gw is not None and self.gw[0] == n
+        envio = self.envio(n, c)[0] if codigo == "feita" and n not in self.desfazer else ""
+        rotulo, tom = ("Emitindo", "amarelo") if emitindo else {"falta": ("Envio pendente", "amarelo"), "enviada": ("Enviada ao WhatsApp", "verde"), "grupo": ("Enviada ao WhatsApp", "verde"),
+                                                                                  "indo": ("Enviando ao WhatsApp", "amarelo"), "incerto": ("Verificar envio", "amarelo")}.get(envio, (situ, TONS[codigo]))
+        fila = self.na_fila() if codigo != "feita" else []
+        if n in fila and self.furou(n) and len(fila) > 1 and not emitindo:
+            rotulo = f'Prioridade  •  {rotulo}'
+        presa = self.presa(n) if codigo in ("pronta", "aguarde", "parada", "baixar") and not emitindo else ""
+        tardia = codigo in ("pronta", "aguarde", "baixar") and not emitindo and vigia.antiga(self.base, n)
+        if presa:
+            rotulo, tom = "Emissão suspensa", "vermelho"
+        elif tardia and codigo == "pronta":
+            rotulo, tom = "Confirmar emissão", "amarelo"
+        elif codigo == "feita" and n in self.desfazer:
+            rotulo, tom = "Cancelada no Fast Delivery", "vermelho"
+        frete = "a verificar" if c["Frete"] == "VERIFICAR" else "R$ " + f"{Decimal(c['Frete'].replace(',', '.')):,.2f}".translate(str.maketrans(",.", ".,"))
+        notas = "" if codigo == "feita" else f"{c['Total']} notas   •   "
+        dados = (c["Placa"], c["Motorista"], f"Carga {n}   •   {notas}Frete {frete}   •   {c['Empresa']}")
+        if codigo == "semxml":
+            dados = (*dados[:2], f"Carga {n}   •   {c['Empresa']}")
+            return rotulo, tom, dados, *((("O Fast Delivery não mostra as chaves das notas desta carga. Assim que elas aparecerem, a carga será atualizada automaticamente.", pedido_de_xml(c)), ("pedir",)) if n == self.sel else (None, None))
+        if codigo == "cancelada":
+            dados = (*dados[:2], f"Carga {n}   •   {c['Empresa']}")
+            if n != self.sel:
+                return rotulo, tom, dados, None, None
+            x, br = self.desfazer[n], lambda t, horas: f"{datetime.fromisoformat(t) + timedelta(hours=horas):%d/%m às %H:%M}"
+            prazos = [f"{nome} até {br(x[k], horas)}" for nome, k, horas in (("MDF-e", "mdfe_em", 24), ("CT-e", "cte_em", 168)) if x[k]]
+            textos = [f"Cancelada no Fast Delivery em {br(x['em'], 0)}. {self.o_que_cancelar(n)}"] + (["Prazo usual de cancelamento: " + "; ".join(prazos) + "."] if prazos else [])
+            return rotulo, tom, dados, (*textos, "As emissões automáticas deste caminhão estão suspensas até a confirmação."), ("resolvida",) + (("pasta",) if any(self.pasta_placa().glob("*.pdf")) else ())
+        if n != self.sel:
+            return rotulo, tom, dados, None, None
+        avisos, faltam = [], len(c.get("Faltam") or [])
+        e = emissao(self.base, n)
+        if codigo == "feita":
+            r = self.hist.get(n) or historico.registro(self.base, c, e)
+            tempo = historico.resumo_do_tempo(r)
+        else:
+            tempo = historico.linha_do_tempo(historico.momentos(self.base, c, e), e.get("sefaz_desde", ""))
+        if tempo:
+            avisos.append(tempo)
+        if presa:
+            avisos.append(f"A carga {presa} deste caminhão foi cancelada após a emissão. Confirme o cancelamento dos documentos para liberar esta carga.")
+        if tardia:
+            avisos.append("Carga recebida com atraso. Verifique no GW se o CT-e já foi emitido.")
+        parou = emissao(self.base, n).get("aviso")
+        if e.get("sefaz") and codigo != "feita" and not emitindo:
+            avisos.append((f"CT-e {e['cte']} salvo. " if e.get("cte") else "") + ("A transmissão será feita quando as emissões forem retomadas." if pausada(self.base)
+                                                                                 else "A transmissão será feita automaticamente quando a SEFAZ for restabelecida."))
+        elif parou and codigo != "feita" and not emitindo:
+            avisos.append(parou[:1].upper() + parou[1:])
+        if emissao(self.base, n).get("fora") and codigo != "feita":
+            avisos.append(f"Notas de outro CNPJ, não incluídas: {', '.join(emissao(self.base, n)['fora'])}")
+        if falta:
+            avisos.append("Clique em Baixar XML, cole a chave no Meu Danfe (Ctrl+V), clique em BUSCAR e baixe o arquivo.")
+        if codigo != "feita":  # placa e transportadora da nota ficam so no Resumo das notas (pedido do usuario em 11/12/2026)
+            avisos += [a for a in (c.get("Avisos") or []) if not any(x in a for x in ("nota(s) sem XML", "NÃO EMITA", "Placa diferente", "com transportadora"))]
+        livre, b = self.gw is None, []
+        if envio == "falta":
+            avisos.append("Clique em Enviar ao WhatsApp, abra o grupo, cole com Ctrl+V e envie.")
+            b.append("whats")
+        elif envio == "incerto":
+            avisos.append("Envio não confirmado. Verifique o grupo: se os PDFs chegaram, clique em Confirmar envio.")
+            b += ["whats", "chegou"]
+        elif envio in ("enviada", "grupo"):
+            b.append("whats")
+        if codigo == "parada" and livre:
+            b.append("continuar")
+        elif codigo == "pronta" and livre:
+            b.append("emitir")
+        if n in fila and len(fila) > 1 and not self.furou(n) and not emitindo:
+            b.append("primeiro")
+        if falta and codigo != "feita":
+            b.append("baixar")
+        if faltam and codigo == "baixar":  # com o XML da maior nota os outros nao fazem falta
+            b.append("todos")
+        if codigo == "baixar" and livre and {x["chave"] for x in notas_principais(self.base, n)} - set(c.get("Faltam") or []):
+            b.append("mesmo")  # ja ha pelo menos um XML
+        if any(self.pasta_placa().glob("*.pdf")):
+            b.append("pasta")
+        if not emitindo and n in self.todas and n not in self.desfazer and e.get("etapa") != "pronto":  # a emitida pelo programa nao tem o que desfazer
+            b.append("desfazer" if codigo == "feita" else "feita")
+        return rotulo, tom, dados, tuple(avisos[:7]), tuple(b)
+
+    def desenhar_cartao(self, q, n, conteudo):
+        rotulo, tom, (placa, motorista, linha), avisos, botoes = conteudo
+        for w in q.winfo_children():
+            w.destroy()
+        aberto = botoes is not None
+        q.configure(border_width=2 if aberto else 1, border_color=v.ACAO if aberto else v.BORDA)
+        cima = ctk.CTkFrame(q, fg_color="transparent", cursor="hand2")
+        cima.pack(fill="x", padx=16, pady=12)
+        v.placa(cima, placa).pack(side="left", padx=(0, 14))
+        v.etiqueta(cima, rotulo, tom).pack(side="right")
+        nomes = ctk.CTkFrame(cima, fg_color="transparent")
+        nomes.pack(side="left", fill="x", expand=True)
+        v.texto(nomes, motorista, 15, True).pack(fill="x")
+        v.texto(nomes, linha, 12, cor=v.SUAVE).pack(fill="x", pady=(2, 0))
+        self.clicavel(cima, lambda e: self.clicar(n))
+        if not aberto:
+            return
+        self.detalhe, self.acoes = "\n".join(avisos), {}
+        for a in avisos:
+            v.texto(q, a, 13, cor=v.SUAVE, wraplength=700).pack(fill="x", padx=18, pady=(0, 6))
+        baixo = ctk.CTkFrame(q, fg_color="transparent", height=1)
+        baixo.pack(fill="x", padx=16, pady=(4, 14))
+        rotulos = {"continuar": ("Continuar emissão", self.preencher), "emitir": ("Emitir CT-e e MDF-e", self.preencher), "mesmo": ("Emitir mesmo assim", self.preencher), "baixar": ("Baixar XML", self.baixar),
+                   "todos": ("Baixar todos os XMLs", self.baixar_todos), "pasta": ("Abrir PDFs", lambda: os.startfile(self.pasta_placa())),
+                   "whats": ("Enviar ao WhatsApp", self.whats), "chegou": ("Confirmar envio", self.chegou), "primeiro": ("Priorizar", self.primeiro), "pedir": ("Solicitar XMLs", self.pedir_xmls), "resolvida": ("Confirmar cancelamento", self.resolver),
+                   "feita": ("Marcar como emitida", self.marcar), "desfazer": ("Marcar como não emitida", self.marcar)}
+        for i, nome in enumerate(botoes):
+            t, acao = rotulos[nome]
+            self.acoes[nome] = v.botao(baixo, t, acao, principal=i == 0 and nome in ("continuar", "emitir", "baixar", "whats", "pedir", "resolvida"), height=36)
+            self.acoes[nome].pack(side="left", padx=(0, 8))
+
+    def clicavel(self, peca, acao):
+        peca.bind("<Button-1>", acao)
+        for w in peca.winfo_children():
+            self.clicavel(w, acao)
+    # ---------------------------------------------------------- botoes
+    def pasta_placa(self):
+        c = self.linhas[self.escolhida()][0]
+        return self.base / c["Empresa"] / c["Placa"]
+
+    def baixar(self):
+        falta = self.linhas[self.escolhida()][1][2]
+        if not falta:
+            return
+        self.tentadas.discard(falta)
+        self.raiz.clipboard_clear()
+        self.raiz.clipboard_append(falta)
+        self.raiz.update()
+        webbrowser.open(danfe.SITE)
+        self.aviso = f"Chave da nota {int(falta[25:34])} copiada. Aguardando o XML em Downloads..."
+        self.por(self.recado, text=self.aviso)
+
+    def pedir_xmls(self):
+        """Copia o pedido e mostra o WhatsApp. A pessoa escolhe a conversa e envia."""
+        self.raiz.clipboard_clear()
+        self.raiz.clipboard_append(pedido_de_xml(self.linhas[self.escolhida()][0]))
+        self.raiz.update()
+        whatsapp.abrir()
+        self.aviso = "Mensagem copiada. No WhatsApp, abra a conversa, cole com Ctrl+V e envie."
+        self.por(self.recado, text=self.aviso)
+
+    def baixar_todos(self):
+        if self.todos is not None and self.todos.winfo_exists():
+            self.todos.lift()
+            return
+        n = self.escolhida()
+        self.abrir_baixar(n, self.linhas[n][0]["Faltam"])
+
+    def abrir_baixar(self, n, chaves):
+        placa = self.todas[n][0]["Placa"]
+        self.todos = v.janela(self.raiz, "Baixar no Meu Danfe", solta=True)
+        danfe.Janela(self.todos, [(n, placa, k) for k in chaves], self.baixados, ao_terminar=lambda: (self.conferir_fn(), True)[1])
+        webbrowser.open(danfe.SITE)
+
+    def preencher(self):
+        n = self.escolhida()
+        presa = self.presa(n)
+        if presa and not messagebox.askyesno("Emissão suspensa", f"A carga {presa} deste caminhão foi cancelada após a emissão e o cancelamento ainda não foi confirmado.\n\nDeseja emitir a carga {n} mesmo assim?", parent=self.raiz):
+            return
+        if self.gw is None and n in self.linhas and self.pode_emitir() and self.gw is None:
+            self.emitir(n)
+
+    def emitir(self, n, auto=False):
+        c = self.todas[n][0]
+        # marca antes de comecar: se a Central fechar no meio, nao recomeca sozinha
+        emitir.anotar(self.base, n, aviso="", sefaz="", **({"auto": datetime.now().isoformat(timespec="seconds")} if auto else {}))
+        chamar = lambda texto: (auto or not na_frente()) and self.avisar("Ação necessária", f"Carga {n}: {texto}", CHAMANDO, f"Carga {n}: {avisos.motivo(texto)}.")
+        self.auto = auto
+        self.gw = (n, conversa.Janela(self.raiz, f"Carga {n} - {c['Placa']}", [PROGRAMA / "gw.py", n], None, auto, chamar))
+        self.aviso = f"Emitindo a carga {n}..."
+        self.atualizar()
+
+    def automatica(self):
+        """Janela para ligar, desligar e escolher quantos XMLs podem faltar."""
+        if self.j_auto is not None and self.j_auto.winfo_exists():
+            self.j_auto.lift()
+            return
+        arq = self.base / "Programa" / "vigia.json"
+        cfg = vigia.ler_json(arq, {})
+        j = self.j_auto = v.janela(self.raiz, "Emissão automática")
+        v.texto(j, "Emissão automática", 20, True).pack(fill="x", padx=24, pady=(20, 4))
+        v.texto(j, "Emite o CT-e e o MDF-e assim que a carga é liberada. Disponível para a Empresa A.",
+                13, cor=v.SUAVE, wraplength=440).pack(fill="x", padx=24)
+        q = ctk.CTkFrame(j, fg_color=v.CARTAO, corner_radius=12, border_width=1, border_color=v.BORDA)
+        q.pack(fill="x", padx=24, pady=14)
+        liga = self.s_auto = ctk.CTkSwitch(q, text="Ativar emissão automática", font=v.fonte(14), text_color=v.TEXTO, progress_color=v.ACAO)
+        liga.pack(anchor="w", padx=16, pady=(16, 12))
+        if cfg.get("emissao_automatica"):
+            liga.select()
+        linha = ctk.CTkFrame(q, fg_color="transparent")
+        linha.pack(fill="x", padx=16)
+        v.texto(linha, "Emitir com até", 14).pack(side="left")
+        campo = self.e_auto = ctk.CTkEntry(linha, width=56, height=34, justify="center", font=v.fonte(14), fg_color=v.CAMPO, border_color=v.BORDA, text_color=v.TEXTO, border_width=1)
+        campo.insert(0, str(cfg.get("max_xml_faltando", FALTAR)))
+        campo.pack(side="left", padx=8)
+        v.texto(linha, "XMLs pendentes", 14).pack(side="left")
+        v.texto(q, "O XML da nota de maior valor é sempre obrigatório.", 12, cor=v.SUAVE, wraplength=400).pack(fill="x", padx=16, pady=(8, 14))
+        erro = v.texto(j, "", 12, cor=v.TONS["vermelho"][1])
+
+        def salvar():
+            if not campo.get().strip().isdigit():
+                erro.configure(text="Informe apenas números.")
+                erro.pack(fill="x", padx=24, pady=(0, 14))
+                return
+            novo = {**vigia.ler_json(arq, {}), "emissao_automatica": bool(liga.get()), "max_xml_faltando": int(campo.get())}
+            vigia.gravar(arq, json.dumps(novo, ensure_ascii=False))
+            j.destroy()
+            self.aviso = "Emissão automática " + ("ativada." if novo["emissao_automatica"] else "desativada.")
+            self.atualizar()
+
+        self.b_auto = v.botao(j, "Salvar", salvar, principal=True, width=120)
+        self.b_auto.pack(side="bottom", anchor="e", padx=24, pady=(0, 20))
+
+    def complementar(self):
+        """Nao depende da carga escolhida: o formulario pergunta a empresa e o CT-e original."""
+        if self.gw is not None:
+            self.aviso = "Aguarde a conclusão da emissão em andamento."
+            self.por(self.recado, text=self.aviso)
+        elif self.j_compl is not None and self.j_compl.winfo_exists():
+            self.j_compl.lift()
+        else:
+            self.j_compl = v.janela(self.raiz, complementar.TITULO)
+            self.f_compl = complementar.Formulario(self.j_compl, gw.lojas_conhecidas(self.base), self.abrir_complementar)
+
+    def abrir_complementar(self, dados):
+        if self.gw is None and self.pode_emitir() and self.gw is None:
+            self.gw = (COMPLEMENTAR, conversa.Janela(self.raiz, f"CT-e complementar do {dados['original']} - {dados['empresa']}", [PROGRAMA / "complementar.py"], dados))
+            self.aviso = f"Emitindo o CT-e complementar do {dados['original']}, {dados['empresa']}..."
+        self.atualizar()
+
+    def contas(self):
+        if self.j_contas is not None and self.j_contas.winfo_exists():
+            self.j_contas.lift()
+            return
+        self.j_contas = v.janela(self.raiz, "Contas")
+        cofre.Janela(self.j_contas, vigia.ler_json(self.base / "Programa" / "vigia.json", {}).get("contas", ["Empresa A"]), self.contas_salvas)
+
+    def contas_salvas(self):
+        self.aviso = "Contas salvas no cofre do Windows."
+        if self.vigia_ligado():
+            (self.base / "Programa" / vigia.VERIFICAR).touch()  # se esperava login, entra agora
+        self.atualizar()
+
+    def limpar_agora(self):
+        if self.conferindo or self.gw is not None:
+            self.aviso = "Aguarde a conclusão da operação em andamento e tente novamente."
+        elif messagebox.askyesno("Limpar emitidas", "Mover para a Lixeira os XMLs e textos de todas as cargas emitidas?\n\nOs PDFs de CT-e e MDF-e são mantidos.", parent=self.raiz):
+            self.limpar_ja, self.aviso = True, "XMLs e textos das cargas emitidas movidos para a Lixeira."
+            self.conferir()
+        self.atualizar()
+
+    def envio(self, n, c):
+        """('falta' ou 'enviada', PDFs) de uma carga emitida; ('', []) se os dois PDFs nao estiverem na pasta."""
+        e = emissao(self.base, n)
+        arquivos = whatsapp.pdfs(self.base, c, e)
+        z = e.get("zap")
+        return ("grupo" if z == "enviado" else "enviada" if e.get("whatsapp") else "indo" if z in ("fila", "enviando", "pedi") and zap.ligado(self.base) else "incerto" if z == "incerto" else "falta") if arquivos else "", arquivos
+
+    def chegou(self):
+        n = self.escolhida()
+        emitir.anotar(self.base, n, zap="enviado", whatsapp=datetime.now().isoformat(timespec="seconds"))
+        self.atualizar()
+
+    def whats(self):
+        """So copia os PDFs e mostra o WhatsApp: o grupo e o envio sao da pessoa."""
+        n = self.escolhida()
+        arquivos = self.envio(n, self.linhas[n][0])[1]
+        try:
+            whatsapp.copiar(arquivos, lambda: self.coladas.append(n))
+        except OSError as x:
+            self.aviso = f"Não foi possível copiar os PDFs: {x}."
+        else:
+            self.aviso = "PDFs copiados. No WhatsApp, abra o grupo, cole com Ctrl+V e envie."
+            whatsapp.abrir()
+        self.atualizar()
+
+    def ver_coladas(self):
+        while self.coladas:
+            n = self.coladas.pop(0)
+            emitir.anotar(self.base, n, whatsapp=datetime.now().isoformat(timespec="seconds"))
+            self.aviso = f"Carga {n}: PDFs colados no WhatsApp. Confirme o envio no grupo."
+
+    def marcar(self):
+        n = self.escolhida()
+        feitas = ler_feitas(self.base)
+        if n in feitas:
+            feitas.discard(n)
+        elif messagebox.askyesno("CT-e emitido", f"O CT-e da carga {n} ({self.linhas[n][0]['Placa']}) já foi transmitido?", parent=self.raiz):
+            feitas.add(n)
+        gravar_feitas(self.base, feitas)
+        self.atualizar()
+
+    def fechar(self):
+        if self.zap is not None or self.ensaio is not None:
+            messagebox.showinfo("WhatsApp", "Aguarde a conclusão do envio ao WhatsApp.", parent=self.raiz)
+            return
+        if self.gw is not None:  # a emissao conversa com esta janela: fechar no meio a cortaria
+            messagebox.showinfo("Emissão em andamento", "Conclua ou interrompa a emissão antes de fechar a Central.", parent=self.raiz)
+            return
+        if not messagebox.askokcancel("Fechar a Central", "O monitoramento e as emissões automáticas serão interrompidos.\n\nPara mantê-los ativos, minimize a janela.\n\nDeseja fechar?", parent=self.raiz):
+            return
+        if self.vigia_ligado():
+            (self.base / "Programa" / vigia.PARAR).touch()
+        self.raiz.destroy()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base", type=Path, default=PROGRAMA.parent)
+    base = ap.parse_args().base
+    ctk.set_appearance_mode(vigia.ler_json(base / "Programa" / "visual.json", {}).get("tema", "light"))
+    raiz = ctk.CTk()
+    if (PROGRAMA / "central.ico").exists():
+        raiz.iconbitmap(PROGRAMA / "central.ico")
+    if not vigia.travar("Local\\CentralDeCargas"):
+        raiz.withdraw()
+        messagebox.showinfo("Central de Cargas", "A Central já está aberta na barra de tarefas.")
+        return 0
+    for _ in range(30):  # fechou e abriu rapido: espera o vigia de antes terminar de desligar
+        if not vigia.ligado(vigia.TRAVA):
+            limpeza.arrumar(base)
+            break
+        time.sleep(0.5)
+    Central(raiz, base, danfe.Baixados(danfe.PASTAS))
+    raiz.after(100, lambda: raiz.state("zoomed"))  # depois que a janela aparece: antes, o CustomTkinter desfaz
+    raiz.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:
+        messagebox.showerror("Central de Cargas", f"A Central não abriu:\n{e}")
+        raise
