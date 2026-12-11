@@ -319,6 +319,7 @@ def aba_da_torre(principal):
 MESES = "Janeiro Fevereiro Março Abril Maio Junho Julho Agosto Setembro Outubro Novembro Dezembro".split()
 
 
+TRAVADA = 120  # segundos com o 'Carregando' na frente do menu antes de recarregar (o normal e cerca de 1 minuto)
 VOLTAR, INSISTIR = 25, 7  # dias: ate onde procurar depois de ficar desligado (25 cabem nos dois meses do calendario); por quanto tempo insistir numa carga que nao abre
 sem_filtro = set()  # janelas em que o filtro de datas falhou na ultima leitura
 
@@ -393,7 +394,11 @@ def abrir_lista(principal, base=None, desde=None):
         # o endereco direto da Torre de Controle da erro: entra pela tela inicial e pelo menu
         if not principal.url.endswith("/home"):
             principal.goto(INICIO, wait_until="domcontentloaded", timeout=60000)
-        esperar(principal, lambda: menu_livre(principal), 240, "o menu do Fast Delivery")
+        try:
+            esperar(principal, lambda: menu_livre(principal), TRAVADA, "o menu do Fast Delivery")
+        except RuntimeError:  # o aviso 'Carregando' pode ficar preso (as duas contas, 11/12/2026): recarrega a pagina
+            principal.goto(INICIO, wait_until="domcontentloaded", timeout=60000)
+            esperar(principal, lambda: menu_livre(principal), 240, "o menu do Fast Delivery")
         grupo = principal.get_by_role("button", name="Monitoramento", exact=True)
         if grupo.get_attribute("aria-expanded") != "true":
             grupo.click(timeout=15000)
