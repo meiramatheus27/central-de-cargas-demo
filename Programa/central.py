@@ -119,6 +119,16 @@ def pedido_de_xml(c):
     return f"Por favor enviar os XMLs do BDV {c['Carga']} {'/'.join(map(nome, c['Lojas']))}".strip()
 
 
+def pedido_da_maior(base, c):
+    """O mesmo pedido, quando o Fast Delivery mostra as notas e falta o XML da maior: diz tambem qual e a nota que a emissao espera."""
+    n, notas = str(c["Carga"]), vigia.ler_json(vigia.pasta_cargas(base) / f"{c['Carga']}.json", {}).get("notas", [])
+    lojas = list(dict.fromkeys(x["nome_loja"] for x in notas if x.get("nome_loja")))
+    principal = notas_principais(base, n)[0]["numero"]
+    if len(c.get("Faltam") or []) == 1:
+        return pedido_de_xml({"Carga": n, "Lojas": lojas}).replace("os XMLs do", f"o XML da nota {principal} do", 1)
+    return pedido_de_xml({"Carga": n, "Lojas": lojas}) + f". A nota {principal} é a mais urgente."
+
+
 def ler_feitas(base):
     arq = base / "Programa" / "emitidas.txt"
     return set(arq.read_text(encoding="utf-8-sig").split()) if arq.exists() else set()
@@ -1084,7 +1094,7 @@ class Central:
         if n in fila and len(fila) > 1 and not self.furou(n) and not emitindo:
             b.append("primeiro")
         if falta and codigo != "feita":
-            b.append("baixar")
+            b += ["baixar", "pedir"]
         if faltam and codigo == "baixar":  # com o XML da maior nota os outros nao fazem falta
             b.append("todos")
         if codigo == "baixar" and livre and {x["chave"] for x in notas_principais(self.base, n)} - set(c.get("Faltam") or []):
@@ -1150,7 +1160,8 @@ class Central:
     def pedir_xmls(self):
         """Copia o pedido e mostra o WhatsApp. A pessoa escolhe a conversa e envia."""
         self.raiz.clipboard_clear()
-        self.raiz.clipboard_append(pedido_de_xml(self.linhas[self.escolhida()][0]))
+        c, (codigo, _, _) = self.linhas[self.escolhida()]
+        self.raiz.clipboard_append(pedido_de_xml(c) if codigo == "semxml" else pedido_da_maior(self.base, c))
         self.raiz.update()
         whatsapp.abrir()
         self.aviso = "Mensagem copiada. No WhatsApp, abra a conversa, cole com Ctrl+V e envie."
