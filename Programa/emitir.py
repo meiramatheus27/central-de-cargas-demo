@@ -22,7 +22,7 @@ from gw import GW, Problema, SemResposta, so_digitos, valor_de
 # contas em que o programa vai ate o fim: {empresa: CNPJ que sai na chave do CT-e}
 CONTAS = {"Empresa A": "11111111000111", "Empresa B": "22222222000122"}
 CNPJS = dict(CONTAS)  # para saber se o GW aberto e o da empresa certa
-SOZINHAS = ("Empresa A",)  # as que a emissao automatica comeca sem clique. Empresa B: so depois de ver uma emissao inteira
+SOZINHAS = ("Empresa A", "Empresa B")  # as que a emissao automatica comeca sem clique (Empresa B: pedido do usuario em 11/12/2026)
 SERIES_MDFE = {"Empresa A": "2"}  # as outras: ver serie_mdfe
 MODELO_DACTE = "9"
 CONSULTA = "/ConsultaControlador?codTela=28"

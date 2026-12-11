@@ -1197,7 +1197,7 @@ class Central:
         j = self.j_auto = v.janela(self.raiz, "Emissão automática")
         q = v.cartao(j)
         q.pack(fill="x", padx=20, pady=(20, 14))
-        liga = self.s_auto = ctk.CTkSwitch(v.ajuste(q, "Emitir automaticamente", "CT-e e MDF-e da Empresa A, assim que a carga é liberada", 290), text="", width=44, progress_color=v.ACAO)
+        liga = self.s_auto = ctk.CTkSwitch(v.ajuste(q, "Emitir automaticamente", "CT-e e MDF-e, assim que a carga é liberada", 290), text="", width=44, progress_color=v.ACAO)
         liga.pack()
         if cfg.get("emissao_automatica"):
             liga.select()
