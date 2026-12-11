@@ -34,6 +34,7 @@ import frota
 import gw
 import historico
 import limpeza
+import relatorio
 import vigia
 import visual as v
 import whatsapp
@@ -238,7 +239,7 @@ class Central:
         self.lista = ctk.CTkScrollableFrame(meio, fg_color="transparent", corner_radius=0, scrollbar_button_color=v.BORDA, scrollbar_button_hover_color=v.SUAVE)
         self.lista.pack(fill="both", expand=True, pady=(8, 0))
         self.frota = frota.Tela(meio, r, self.base, self.frota_mudou)
-        self.relatorio = historico.Tela(meio, self.base)
+        self.relatorio = relatorio.Tela(meio, self.base)
         self.vazio = v.texto(self.lista, "", 14, cor=v.SUAVE, anchor="center", justify="center", wraplength=560)
         r.protocol("WM_DELETE_WINDOW", self.fechar)
 
@@ -252,7 +253,7 @@ class Central:
                                           ("compl", "\uE710", "CT-e complementar", self.complementar), ("auto", "\uE945", "Emissão automática", self.automatica),
                                           ("zap", "\uE724", "WhatsApp", self.whats_auto), ("avisos", "\uEA8F", "Avisos", self.abrir_avisos), ("copia", "\uE74E", "Cópia de segurança", self.abrir_copia), (None,) * 4,
                                           ("frota", "\uE77B", "Caminhões e motoristas", lambda: self.ir("frota")),
-                                          ("resumo", "\uE8A5", "Resumo das notas", self.abrir_resumo), ("relatorio", "\uE9D2", "Relatório do mês", lambda: self.ir("relatorio")), ("contas", "\uE72E", "Contas", self.contas)):
+                                          ("resumo", "\uE8A5", "Resumo das notas", self.abrir_resumo), ("relatorio", "\uE9D2", "Relatórios", lambda: self.ir("relatorio")), ("contas", "\uE72E", "Contas", self.contas)):
             if not nome:
                 ctk.CTkFrame(lado, height=1, fg_color=v.LATERAL_ITEM).pack(fill="x", padx=18, pady=12)
                 continue
@@ -296,7 +297,7 @@ class Central:
         self.pagina, self.sel = pagina, None
         for nome, q in self.menu.items():
             q.configure(fg_color=v.LATERAL_ITEM if nome == pagina else "transparent")
-        self.titulo.configure(text={"cargas": "Cargas para emitir", "emitidas": "Cargas emitidas", "frota": "Caminhões e motoristas", "relatorio": "Relatório do mês"}[pagina])
+        self.titulo.configure(text={"cargas": "Cargas para emitir", "emitidas": "Cargas emitidas", "frota": "Caminhões e motoristas", "relatorio": "Relatórios"}[pagina])
         for peca in (self.b_limpar, self.busca, self.contadores, self.lista, self.frota.quadro, self.relatorio.quadro):
             peca.pack_forget()
         if pagina == "frota":
@@ -755,9 +756,8 @@ class Central:
             self.j_zap.lift()
             return
         j = self.j_zap = v.janela(self.raiz, "WhatsApp")
-        v.texto(j, "WhatsApp", 20, True).pack(fill="x", padx=24, pady=(20, 12))
-        q = ctk.CTkFrame(j, fg_color=v.CARTAO, corner_radius=12, border_width=1, border_color=v.BORDA)
-        q.pack(fill="x", padx=24, pady=(0, 24))
+        q = v.cartao(j)
+        q.pack(fill="x", padx=20, pady=20)
         v.texto(q, "Nome do grupo", 13, True).pack(fill="x", padx=16, pady=(16, 6))
         self.e_grupo = ctk.CTkEntry(q, width=400, height=38, font=v.fonte(14), fg_color=v.CAMPO, border_color=v.BORDA, text_color=v.TEXTO, border_width=1)
         self.e_grupo.insert(0, zap.ler(self.base).get("grupo", ""))
@@ -1195,23 +1195,15 @@ class Central:
         arq = self.base / "Programa" / "vigia.json"
         cfg = vigia.ler_json(arq, {})
         j = self.j_auto = v.janela(self.raiz, "Emissão automática")
-        v.texto(j, "Emissão automática", 20, True).pack(fill="x", padx=24, pady=(20, 4))
-        v.texto(j, "Emite o CT-e e o MDF-e assim que a carga é liberada. Disponível para a Empresa A.",
-                13, cor=v.SUAVE, wraplength=440).pack(fill="x", padx=24)
-        q = ctk.CTkFrame(j, fg_color=v.CARTAO, corner_radius=12, border_width=1, border_color=v.BORDA)
-        q.pack(fill="x", padx=24, pady=14)
-        liga = self.s_auto = ctk.CTkSwitch(q, text="Ativar emissão automática", font=v.fonte(14), text_color=v.TEXTO, progress_color=v.ACAO)
-        liga.pack(anchor="w", padx=16, pady=(16, 12))
+        q = v.cartao(j)
+        q.pack(fill="x", padx=20, pady=(20, 14))
+        liga = self.s_auto = ctk.CTkSwitch(v.ajuste(q, "Emitir automaticamente", "CT-e e MDF-e da Empresa A, assim que a carga é liberada", 290), text="", width=44, progress_color=v.ACAO)
+        liga.pack()
         if cfg.get("emissao_automatica"):
             liga.select()
-        linha = ctk.CTkFrame(q, fg_color="transparent")
-        linha.pack(fill="x", padx=16)
-        v.texto(linha, "Emitir com até", 14).pack(side="left")
-        campo = self.e_auto = ctk.CTkEntry(linha, width=56, height=34, justify="center", font=v.fonte(14), fg_color=v.CAMPO, border_color=v.BORDA, text_color=v.TEXTO, border_width=1)
+        campo = self.e_auto = ctk.CTkEntry(v.ajuste(q, "Limite de XMLs pendentes", "O XML da nota de maior valor é sempre obrigatório.", 290), width=64, height=34, justify="center", font=v.fonte(14), fg_color=v.CAMPO, border_color=v.BORDA, text_color=v.TEXTO, border_width=1)
         campo.insert(0, str(cfg.get("max_xml_faltando", FALTAR)))
-        campo.pack(side="left", padx=8)
-        v.texto(linha, "XMLs pendentes", 14).pack(side="left")
-        v.texto(q, "O XML da nota de maior valor é sempre obrigatório.", 12, cor=v.SUAVE, wraplength=400).pack(fill="x", padx=16, pady=(8, 14))
+        campo.pack()
         erro = v.texto(j, "", 12, cor=v.TONS["vermelho"][1])
 
         def salvar():

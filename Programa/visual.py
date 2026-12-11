@@ -27,14 +27,45 @@ def botao(pai, t, acao, principal=False, **k):
                          **{"height": 38 if principal else 34, "width": 8 * len(t) + 26, **cores, **k})
 
 
-def escolha(pai, opcoes):
-    """Opcoes lado a lado, uma marcada. A marcada fica com letra branca. Use .get() e .escolher(opcao)."""
+def cartao(pai):
+    return ctk.CTkFrame(pai, fg_color=CARTAO, corner_radius=12, border_width=1, border_color=BORDA)
+
+
+def ajuste(pai, titulo, ajuda="", largura=250):
+    """Linha de uma janela de ajustes: nome (e explicacao curta) a esquerda, controle a direita. Devolve o lugar do controle.
+    Uma linha fina separa da anterior."""
+    if pai.winfo_children():
+        ctk.CTkFrame(pai, height=2, corner_radius=0, fg_color=BORDA).pack(fill="x", padx=16)
+    linha = ctk.CTkFrame(pai, fg_color="transparent")
+    linha.pack(fill="x", padx=16, pady=12)
+    direita = ctk.CTkFrame(linha, fg_color="transparent")
+    direita.pack(side="right", padx=(24, 0))
+    nomes = ctk.CTkFrame(linha, fg_color="transparent")
+    nomes.pack(side="left")
+    texto(nomes, titulo, 14, True, width=largura).pack(fill="x")
+    if ajuda:
+        texto(nomes, ajuda, 12, cor=SUAVE, wraplength=largura).pack(fill="x", pady=(2, 0))
+    return direita
+
+
+def lista(pai, opcoes, acao, **k):
+    """Caixa de escolha que abre para baixo, sempre do mesmo tamanho."""
+    return ctk.CTkOptionMenu(pai, values=opcoes, command=acao, font=fonte(13), dropdown_font=fonte(13), fg_color=CAMPO, text_color=TEXTO, button_color=BORDA, button_hover_color=TONS["cinza"][0],
+                             dropdown_fg_color=CARTAO, dropdown_text_color=TEXTO, dropdown_hover_color=TONS["cinza"][0], dynamic_resizing=False, **{"height": 34, "width": 120, **k})
+
+
+def escolha(pai, opcoes, acao=lambda nome: None):
+    """Opcoes lado a lado, uma marcada. A marcada fica com letra branca. Use .get() e .escolher(opcao). acao: no clique da pessoa."""
     def pintar(escolhida):
         for nome, b in s._buttons_dict.items():
             b.configure(text_color="#FFFFFF" if nome == escolhida else TEXTO)
 
+    def clicou(nome):
+        pintar(nome)
+        acao(nome)
+
     s = ctk.CTkSegmentedButton(pai, values=opcoes, height=36, font=fonte(13, True), fg_color=TONS["cinza"][0], unselected_color=TONS["cinza"][0],
-                               unselected_hover_color=BORDA, selected_color=ACAO, selected_hover_color=ACAO_FORTE, text_color=TEXTO, command=pintar)
+                               unselected_hover_color=BORDA, selected_color=ACAO, selected_hover_color=ACAO_FORTE, text_color=TEXTO, command=clicou)
     for i in range(len(opcoes)):  # todas do mesmo tamanho
         s.grid_columnconfigure(i, weight=1, uniform="opcao")
     s.escolher = lambda nome: (s.set(nome), pintar(nome))

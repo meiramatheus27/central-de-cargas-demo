@@ -128,9 +128,8 @@ class Tela:
         self.antigo = self.frota[placa] if placa else None
         c = self.antigo or {**dict.fromkeys((*PLACAS, *MOTORISTAS), ""), "veiculo": TIPOS[0]}
         j = self.form = v.janela(self.raiz, "Editar caminhão" if placa else "Adicionar caminhão")
-        v.texto(j, "Editar caminhão" if placa else "Adicionar caminhão", 20, True).pack(fill="x", padx=24, pady=(20, 12))
         q = ctk.CTkFrame(j, fg_color=v.CARTAO, corner_radius=12, border_width=1, border_color=v.BORDA)
-        q.pack(fill="x", padx=24)
+        q.pack(fill="x", padx=24, pady=(20, 0))
         q.columnconfigure((0, 1), weight=1, uniform="c")
         estilo = {"height": 36, "font": v.fonte(14), "fg_color": v.CAMPO, "border_color": v.BORDA, "text_color": v.TEXTO, "border_width": 1}
         self.campos, self.erros = {}, {}

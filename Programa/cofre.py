@@ -60,9 +60,7 @@ class Janela:
         import customtkinter as ctk  # so a Central precisa: o vigia e a emissao usam este arquivo sem janela
         import visual as v
         self.tons = v.TONS
-        v.texto(janela, "Contas", 20, True).pack(fill="x", padx=24, pady=(20, 4))
-        v.texto(janela, "Cadastre uma vez e o app entra sozinho. As senhas ficam no cofre do Windows, só neste computador e no seu usuário.\n"
-                "Conta que você não usa pode ficar em branco.", 13, cor=v.SUAVE, wraplength=760).pack(fill="x", padx=24)
+        v.texto(janela, "As senhas ficam no cofre do Windows, somente neste computador.", 13, cor=v.SUAVE, wraplength=760).pack(fill="x", padx=24, pady=(20, 0))
         q = ctk.CTkFrame(janela, fg_color=v.CARTAO, corner_radius=12, border_width=1, border_color=v.BORDA)
         q.pack(padx=24, pady=14)
         for i, t in enumerate(("Conta", "E-mail", "Senha")):

@@ -1,6 +1,5 @@
-"""O que ja foi emitido fica guardado em historico.json, mesmo depois da limpeza: serve a busca, a linha do tempo e o relatorio do mes.
+"""O que ja foi emitido fica guardado em historico.json, mesmo depois da limpeza: serve a busca, a linha do tempo e os relatorios (relatorio.py).
 Tambem faz a copia de seguranca diaria dos dados (sem senhas: elas ficam so no cofre do Windows)."""
-import csv
 import json
 import os
 import re
@@ -21,7 +20,6 @@ import visual as v
 import whatsapp
 
 GUARDAR = 30  # copias de seguranca
-MESES = ("janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro")
 
 
 # ------------------------------------------------------------------ dados
@@ -118,19 +116,6 @@ def somar(registros, campo):
     return sorted(((n, q, t) for n, (q, t) in grupos.items()), key=lambda x: (-x[2], x[0]))
 
 
-def planilha(base, mes, registros):
-    """CSV que o Excel em portugues abre direto, com uma linha por carga."""
-    arq = base / "Programa" / "Relatorios" / f"Cargas {mes}.csv"
-    arq.parent.mkdir(exist_ok=True)
-    with open(arq, "w", encoding="utf-8-sig", newline="") as f:
-        w = csv.writer(f, delimiter=";")
-        w.writerow(["Data", "Carga", "Empresa", "Placa", "Motorista", "Lojas", "Notas", "Frete", "CT-e", "MDF-e"])
-        for r in registros:
-            q = quando(r)
-            w.writerow([f"{q[8:10]}/{q[5:7]}/{q[:4]}", r["carga"], r["empresa"], r["placa"], r["motorista"], r["lojas"], r["notas"], f"{valor(r):.2f}".replace(".", ","), r["cte"], r["mdfe"]])
-    return arq
-
-
 # ------------------------------------------------------- copia de seguranca
 def zipar(base, tmp):
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
@@ -199,14 +184,12 @@ def mesmo_disco(base, pasta):
 class JanelaCopia:
     def __init__(self, janela, base, ao_mudar=lambda: None):
         self.janela, self.base, self.ao_mudar = janela, base, ao_mudar
-        v.texto(janela, "Cópia de segurança", 20, True).pack(fill="x", padx=24, pady=(20, 12))
-        q = ctk.CTkFrame(janela, fg_color=v.CARTAO, corner_radius=12, border_width=1, border_color=v.BORDA)
-        q.pack(fill="x", padx=24, pady=(0, 24))
+        q = v.cartao(janela)
+        q.pack(fill="x", padx=20, pady=20)
         v.texto(q, "Pasta no OneDrive ou pendrive", 13, True).pack(fill="x", padx=16, pady=(16, 6))
         self.t_pasta = v.texto(q, "", 13, cor=v.SUAVE, wraplength=420)
         self.t_pasta.pack(fill="x", padx=16)
         self.t_estado = v.texto(q, "", 13, wraplength=420)
-        self.t_estado.pack(fill="x", padx=16, pady=(8, 0))
         linha = ctk.CTkFrame(q, fg_color="transparent")
         linha.pack(fill="x", padx=16, pady=16)
         self.b_escolher = v.botao(linha, "Escolher pasta", self.escolher, principal=True)
@@ -226,6 +209,7 @@ class JanelaCopia:
 
     def dizer(self, texto, tom):
         self.t_estado.configure(text=texto, text_color=v.TONS[tom][1])
+        self.t_estado.pack(fill="x", padx=16, pady=(8, 0), after=self.t_pasta) if texto else self.t_estado.pack_forget()
 
     def escolher(self):
         pasta = filedialog.askdirectory(parent=self.janela, title="Pasta da cópia de segurança", mustexist=True)
@@ -254,58 +238,3 @@ class JanelaCopia:
         self.ao_mudar()
 
 
-class Tela:
-    """Pagina Relatorio do mes."""
-
-    def __init__(self, pai, base):
-        self.base, self.mes = base, ""
-        self.quadro = ctk.CTkFrame(pai, fg_color="transparent")
-        topo = ctk.CTkFrame(self.quadro, fg_color="transparent")
-        topo.pack(fill="x", pady=(0, 10))
-        self.escolha = ctk.CTkOptionMenu(topo, values=[""], height=34, width=190, font=v.fonte(13), dropdown_font=v.fonte(13), fg_color=v.CARTAO, text_color=v.TEXTO, button_color=v.BORDA,
-                                         button_hover_color=v.TONS["cinza"][0], dropdown_fg_color=v.CARTAO, dropdown_text_color=v.TEXTO, dropdown_hover_color=v.TONS["cinza"][0], command=self.escolher)
-        self.escolha.pack(side="left")
-        self.b_excel = v.botao(topo, "Abrir no Excel", self.excel, principal=True, width=150)
-        self.b_excel.pack(side="right")
-        self.total = v.texto(self.quadro, "", 18, True)
-        self.total.pack(fill="x")
-        v.texto(self.quadro, "Não inclui reentregas nem CT-es complementares.", 12, cor=v.SUAVE).pack(fill="x", pady=(2, 10))
-        self.lista = ctk.CTkScrollableFrame(self.quadro, fg_color="transparent", corner_radius=0, scrollbar_button_color=v.BORDA, scrollbar_button_hover_color=v.SUAVE)
-        self.lista.pack(fill="both", expand=True)
-
-    def escolher(self, nome):
-        self.mes = self.nomes[nome]
-        self.mostrar()
-
-    def mostrar(self):
-        tudo = sorted(ler(self.base).values(), key=quando)
-        meses = sorted({quando(r)[:7] for r in tudo} | {f"{date.today():%Y-%m}"}, reverse=True)
-        self.nomes = {f"{MESES[int(m[5:]) - 1].capitalize()} de {m[:4]}": m for m in meses}
-        self.mes = self.mes if self.mes in meses else meses[0]
-        self.escolha.configure(values=list(self.nomes))
-        self.escolha.set(next(n for n, m in self.nomes.items() if m == self.mes))
-        self.registros = [r for r in tudo if quando(r)[:7] == self.mes]
-        n = len(self.registros)
-        self.total.configure(text=f"{n} carga{'s' * (n != 1)}   •   {reais(sum((valor(r) for r in self.registros), Decimal(0)))} de frete")
-        for w in self.lista.winfo_children():
-            w.destroy()
-        for campo, titulo in (("empresa", "Por empresa"), ("motorista", "Por motorista"), ("placa", "Por placa")):
-            linhas = somar(self.registros, campo)
-            if not linhas:
-                continue
-            q = ctk.CTkFrame(self.lista, fg_color=v.CARTAO, corner_radius=12, border_width=1, border_color=v.BORDA)
-            q.pack(fill="x", pady=(0, 10), padx=(0, 8))
-            q.columnconfigure(0, weight=1)
-            v.texto(q, titulo, 15, True).grid(row=0, column=0, columnspan=3, sticky="w", padx=16, pady=(12, 6))
-            for i, (nome, quantas, total) in enumerate(linhas, 1):
-                fim = 12 if i == len(linhas) else 3
-                v.texto(q, nome, 13).grid(row=i, column=0, sticky="w", padx=16, pady=(3, fim))
-                v.texto(q, f"{quantas} carga{'s' * (quantas != 1)}", 13, cor=v.SUAVE).grid(row=i, column=1, sticky="e", padx=16, pady=(3, fim))
-                v.texto(q, reais(total), 13, True, width=120, anchor="e").grid(row=i, column=2, sticky="e", padx=16, pady=(3, fim))
-
-    def excel(self):
-        from tkinter import messagebox
-        try:
-            os.startfile(planilha(self.base, self.mes, self.registros))
-        except OSError:
-            messagebox.showinfo("Relatório", "A planilha deste mês já está aberta no Excel. Feche e clique de novo.", parent=self.quadro)

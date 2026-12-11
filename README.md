@@ -25,7 +25,8 @@ Feito em Python (Playwright + Edge, CustomTkinter) e PowerShell 5.1, com ajuda d
 | `complementar.py` | CT-e complementar ou reentrega |
 | `cofre.py`, `navegador.py` | senhas no cofre do Windows e login nos sites |
 | `whatsapp.py`, `zap.py` | envio dos PDFs |
-| `historico.py`, `avisos.py` | histórico, relatório, cópia de segurança e avisos |
+| `historico.py`, `avisos.py` | histórico, cópia de segurança e avisos |
+| `relatorio.py` | relatórios com filtros e planilha do Excel |
 | `frota.py`, `limpeza.py`, `danfe.py` | cadastros, limpeza de arquivos e XMLs baixados |
 
 ## Para ajudar
