@@ -211,6 +211,9 @@ def incerto(base, numero, oque):
         raise Problema(f"parei para não duplicar {oque}")
 
 
+ESPERA_LEITURA = 15 * 60  # segundos esperando a proxima leitura do Fast Delivery antes de parar (o vigia tenta de novo em 2 minutos quando falha)
+
+
 def vigia_em_dia(base, empresa):
     """O vigia olhou a lista desta empresa no Fast Delivery ha menos de 20 minutos?"""
     olhou = base / "Programa" / "vigia_agora.json"
@@ -223,6 +226,16 @@ def ainda_vale(base, numero, empresa):
     if cancel.exists() and numero in cancel.read_text(encoding="utf-8-sig").split():
         raise Problema(f"a carga {numero} foi CANCELADA no Fast Delivery")
     if not vigia_em_dia(base, empresa):
+        # a leitura pode so estar atrasada (site lento, login): espera a proxima antes de envolver a pessoa (pedido do usuario em 11/12/2026)
+        print("Aguardando a próxima leitura do Fast Delivery para confirmar a carga...", flush=True)
+        fim = time.time() + ESPERA_LEITURA
+        while time.time() < fim and not vigia_em_dia(base, empresa):
+            time.sleep(10)
+        if vigia_em_dia(base, empresa):
+            print("Leitura em dia. Continuando.", flush=True)
+            return ainda_vale(base, numero, empresa)  # a leitura nova pode ter achado a carga cancelada
+        if conversa.AUTO:
+            raise Problema("o Fast Delivery não foi lido nos últimos 20 minutos. Confira a carga no Fast Delivery e clique em Continuar emissão")
         if gw.perguntar("O vigia não olhou o Fast Delivery nos últimos 20 minutos. Olhe lá: a carga está normal (sem risco)?",
                         ["Está normal, pode continuar", "Está riscada, ou não sei: parar aqui"]):
             raise Problema("confira a carga no Fast Delivery antes de emitir")
