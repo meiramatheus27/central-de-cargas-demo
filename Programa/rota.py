@@ -1,6 +1,8 @@
 """A rota do MDF-e. O GW escolhe sozinho quando existe uma so para as duas cidades; se nao existe, o programa cadastra
 (passo a passo do usuario em 10/12/2026): nome ORIGEM X LOJA, as cidades do manifesto e o Km Total da tabela de frete."""
 import json
+import re
+import unicodedata
 
 import conversa
 import emitir
@@ -47,6 +49,24 @@ def da_tabela(base, d, origem):
     return (x["nome"].strip().upper(), int(x["km"])) if x and x.get("nome") and int(x.get("km") or 0) > 0 else None
 
 
+def simples(texto):
+    """'São Lourenço-PE' -> 'SAO LOURENCO': para comparar nomes de rota e de cidade."""
+    t = unicodedata.normalize("NFKD", texto.upper()).encode("ascii", "ignore").decode()
+    return re.sub(r"\s+", " ", re.sub(r"[^A-Z0-9 ]", " ", re.sub(r"-[A-Z]{2}\s*$", "", t.strip()))).strip()
+
+
+def pelo_nome(ha, t, loja=None):
+    """A consulta do GW devolve todas as rotas, nao so as das duas cidades (32 em 11/12/2026, para Moreno-Recife).
+    Escolhe a de nome ORIGEM X DESTINO ou, sem ela, ORIGEM X <loja da tabela>. So vale se for uma so."""
+    origem = simples(t["origem"])
+    for alvo in (t["destino"], loja):
+        if alvo:
+            certas = [r for r in ha if simples(r[1]) == f"{origem} X {simples(alvo)}"]
+            if len(certas) == 1:
+                return certas[0]
+    return None
+
+
 def perguntar(texto, opcoes):
     """Pergunta mesmo na emissao que comecou sozinha (pedido do usuario em 11/12/2026: so tirar quando ele vir uma rota criada e pedir)."""
     return gw.digitar(texto, opcoes, True) if conversa.AUTO else gw.perguntar(texto, opcoes)
@@ -86,6 +106,18 @@ def resolver(ctx, pagina, d, t, base, avisos):
     """O manifesto ficou sem rota. Deixa uma escolhida (True) ou uma cadastrada, e o manifesto tem que ser preenchido de novo (False)."""
     origem, destino = f"{t['origem']}/{t['uf_origem']}", f"{t['destino']}/{t['uf_destino']}"
     ha = cadastradas(ctx, t)
+    loja = (da_tabela(base, d, t["origem"]) or (None,))[0]
+    if ha:  # a lista e de todas as rotas entre os dois estados (nao so das duas cidades): o nome diz qual liga as duas
+        escolhida = pelo_nome(ha, t, loja)
+        if escolhida:
+            print(f"Rota escolhida pelo nome: {escolhida[1]}", flush=True)
+            pagina.locator("#rota").select_option(escolhida[0])
+            pagina.wait_for_timeout(2000)  # o GW busca os percursos da rota
+            return True
+        nomes = [simples(x) for x in (t["destino"], loja) if x]
+        if not any(n in simples(r[1]) for r in ha for n in nomes) and not d.get("_sem_nome"):
+            d["_sem_nome"] = 1  # uma vez so: se a rota criada tambem nao tiver o nome, pergunta qual e
+            ha = []  # nenhuma fala do destino: e como se nao houvesse rota
     if len(ha) > 1:
         if conversa.AUTO:
             raise SemRota(f"há {len(ha)} rotas de {origem} para {destino} e alguém precisa escolher. O MDF-e não foi salvo")
