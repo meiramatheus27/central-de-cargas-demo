@@ -3,7 +3,9 @@
 Nao mexe no site: so copia a chave da vez, percebe quando o XML chegou na
 pasta de downloads e copia a proxima. Quem cola, confirma e baixa e a pessoa.
 """
+import os
 import re
+import subprocess
 import threading
 import time
 import webbrowser
@@ -15,6 +17,39 @@ import visual as v
 
 PASTAS = [Path(r"E:\Downloads"), Path.home() / "Downloads"]
 SITE = "https://meudanfe.com.br/"
+# Edge separado, so do Meu Danfe: o programa consegue fechar quando os XMLs chegam (o navegador da pessoa fica como esta)
+PERFIL = Path.home() / ".vigia-cargas" / "meudanfe"
+EDGES = [Path(os.environ.get(v, "")) / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+         for v in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")]
+SEM_JANELA = 0x08000000
+
+
+def abrir_site():
+    """Abre o Meu Danfe no Edge proprio. Sem o Edge, usa o navegador padrao (e ai nao fecha sozinho)."""
+    edge = next((e for e in EDGES if e.is_file()), None)
+    if edge:
+        try:
+            subprocess.Popen([str(edge), f"--user-data-dir={PERFIL}", "--no-first-run", "--no-default-browser-check",
+                              "--hide-crash-restore-bubble", "--new-window", SITE])
+            return
+        except OSError:
+            pass
+    webbrowser.open(SITE)
+
+
+def fechar_site():
+    """Fecha o Edge do Meu Danfe, se estiver aberto. Nao mexe em nenhum outro navegador."""
+    filtro = str(PERFIL).replace("'", "''")
+    cmd = ("Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | Where-Object { $_.CommandLine -and "
+           f"$_.CommandLine.Contains('{filtro}') -and $_.CommandLine -notmatch '--type=' }} | ForEach-Object {{ $_.ProcessId }}")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True,
+                           timeout=30, creationflags=SEM_JANELA)
+        for pid in r.stdout.split():
+            if pid.isdigit():  # sem /F: o Edge fecha normalmente, como no X
+                subprocess.run(["taskkill", "/PID", pid], capture_output=True, timeout=15, creationflags=SEM_JANELA)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 class Baixados:
@@ -48,8 +83,10 @@ class Baixados:
 
 
 class Janela:
-    def __init__(self, raiz, faltantes, baixados, copiar=None, ao_terminar=lambda: True):
+    def __init__(self, raiz, faltantes, baixados, copiar=None, ao_terminar=lambda: True, fechar=None, espera=2500):
         self.raiz, self.fila, self.baixados, self.ao_terminar = raiz, list(faltantes), baixados, ao_terminar
+        self.fechar_site, self.espera = fechar or fechar_site, espera
+        raiz.protocol("WM_DELETE_WINDOW", self.sair)
         self.copiar_fn = copiar or self._copiar
         self.total, self.prontas, self.atual, self.terminou = len(self.fila), 0, None, False
         raiz.title("Baixar no Meu Danfe")
@@ -68,10 +105,16 @@ class Janela:
         linha = ctk.CTkFrame(raiz, fg_color="transparent")
         linha.pack(side="bottom", fill="x", padx=24, pady=18)
         self.botoes = [v.botao(linha, t, c) for t, c in
-                       (("Abrir o site", lambda: webbrowser.open(SITE)), ("Copiar de novo", self.recopiar), ("Pular esta nota", self.pular))]
+                       (("Abrir o site", abrir_site), ("Copiar de novo", self.recopiar), ("Pular esta nota", self.pular))]
         for b in self.botoes:
             b.pack(side="left", padx=(0, 8))
         self.verificar()
+
+    def sair(self):
+        """Fechar a janela tambem fecha o Edge do Meu Danfe."""
+        threading.Thread(target=self.fechar_site, daemon=True).start()
+        if self.raiz.winfo_exists():
+            self.raiz.destroy()
 
     def _copiar(self, texto):
         self.raiz.clipboard_clear()
@@ -121,7 +164,9 @@ class Janela:
         if not self.total:
             self.titulo.configure(text="Não falta nenhum XML")
             self.dica.configure(text="Todas as cargas cadastradas estão completas.")
+            self.raiz.after(self.espera, self.sair)
             return
+        threading.Thread(target=self.fechar_site, daemon=True).start()
         self.titulo.configure(text=f"Pronto: {self.total} de {self.total} baixadas")
         self.dica.configure(text="Colocando os XMLs nas cargas...")
         self.resultado = None
@@ -138,6 +183,7 @@ class Janela:
         if self.resultado is None:
             self.raiz.after(300, self.esperar_fim)
         elif self.resultado:
-            self.dica.configure(text="XMLs colocados nas cargas. O Resumo já está atualizado. Pode fechar esta janela.")
+            self.dica.configure(text="XMLs vinculados às cargas.")
+            self.raiz.after(self.espera, self.sair)
         else:
-            self.dica.configure(text="Os XMLs foram baixados, mas não consegui atualizar as cargas. Clique em Atualizar na Central.")
+            self.dica.configure(text="XMLs baixados, mas as cargas não foram atualizadas. Clique em Atualizar na Central.")

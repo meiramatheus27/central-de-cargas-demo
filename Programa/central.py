@@ -578,6 +578,7 @@ class Central:
             chegou = (faltam - self.tentadas) & self.baixados.chaves() if faltam else set()
             if chegou:
                 self.tentadas |= chegou  # um XML recusado nao fica sendo conferido sem parar
+                threading.Thread(target=danfe.fechar_site, daemon=True).start()
                 self.aviso = f"XML recebido: nota {', '.join(str(int(k[25:34])) for k in sorted(chegou))}. Vinculando à carga..."
                 self.conferir()
         if self.gw is not None and self.gw[1].poll() is not None:
@@ -1153,7 +1154,7 @@ class Central:
         self.raiz.clipboard_clear()
         self.raiz.clipboard_append(falta)
         self.raiz.update()
-        webbrowser.open(danfe.SITE)
+        danfe.abrir_site()
         self.aviso = f"Chave da nota {int(falta[25:34])} copiada. Aguardando o XML em Downloads..."
         self.por(self.recado, text=self.aviso)
 
@@ -1178,7 +1179,7 @@ class Central:
         placa = self.todas[n][0]["Placa"]
         self.todos = v.janela(self.raiz, "Baixar no Meu Danfe", solta=True)
         danfe.Janela(self.todos, [(n, placa, k) for k in chaves], self.baixados, ao_terminar=lambda: (self.conferir_fn(), True)[1])
-        webbrowser.open(danfe.SITE)
+        danfe.abrir_site()
 
     def preencher(self):
         n = self.escolhida()
