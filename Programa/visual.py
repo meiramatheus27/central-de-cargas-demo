@@ -1,4 +1,6 @@
 """Cores, letras e pecas visuais das janelas da Central. Cada cor e um par: (modo claro, modo escuro)."""
+import time
+
 import customtkinter as ctk
 
 FUNDO, CARTAO, BORDA = ("#F1F4F3", "#14191B"), ("#FFFFFF", "#1E2528"), ("#DBE2E0", "#2E383B")
@@ -10,6 +12,8 @@ TONS = {  # (fundo, letra)
     "verde": (("#DDF3E4", "#173A26"), ("#14633A", "#8FDDAE")), "amarelo": (("#FCEFC9", "#40330F"), ("#7A5200", "#F0CC74")),
     "vermelho": (("#FBE1DE", "#45201D"), ("#A12A1F", "#F3A79F")), "cinza": (("#E6ECEA", "#2A3437"), ("#465559", "#B7C4C7"))}
 ICONES = "Segoe MDL2 Assets"
+QUADRO = 16  # ms entre quadros das animacoes (cerca de 60 por segundo)
+_animando = {}  # (peca, nome) -> id do after: uma animacao nova da mesma peca cancela a anterior
 
 
 def fonte(tamanho=13, forte=False):
@@ -94,5 +98,169 @@ def janela(raiz, titulo, solta=False):
     if not solta:
         j.transient(raiz)
     # o CustomTkinter esconde a janela para pintar a barra de titulo e as vezes nao a mostra de volta
-    j.after(200, lambda: j.winfo_exists() and (j.deiconify(), j.lift(), j.focus_force()))
+    try:
+        j.attributes("-alpha", 0.0)  # aparece aos poucos quando for mostrada
+    except Exception:
+        pass
+    j.after(200, lambda: j.winfo_exists() and (j.deiconify(), j.lift(), j.focus_force(), surgir(j)))
+    real, existe = j.destroy, j.winfo_exists
+
+    def fechar():
+        if existe() and not getattr(j, "fechando", False):
+            j.fechando = True  # para o programa ela ja fechou: pode abrir outra igual enquanto esta some
+            j.winfo_exists = lambda: False
+            sumir(j, real)
+    j.destroy = fechar  # some aos poucos em vez de sumir de uma vez
     return j
+
+
+# ---------------------------------------------------------- animacoes
+# Todas sao curtas (no maximo 0,4 s), com poucos quadros, e param sozinhas se a peca sumir. Nenhuma refaz a tela:
+# so mudam uma cor, uma altura, um texto ou a transparencia da janela.
+
+def cor(par):
+    """A cor em uso agora (o par e claro/escuro)."""
+    if isinstance(par, (tuple, list)):
+        return par[1] if ctk.get_appearance_mode() == "Dark" else par[0]
+    return par
+
+
+def misturar(a, b, x):
+    a, b = cor(a).lstrip("#"), cor(b).lstrip("#")
+    return "#" + "".join(f"{round(int(a[i:i + 2], 16) + (int(b[i:i + 2], 16) - int(a[i:i + 2], 16)) * x):02X}" for i in (0, 2, 4))
+
+
+def suave(x):
+    return 1 - (1 - x) ** 3  # comeca rapido e chega devagar
+
+
+def animar(peca, nome, duracao, passo, fim=None):
+    """Chama passo(x) com x de 0 a 1 durante 'duracao' ms. Cancela a animacao anterior de mesmo nome na mesma peca."""
+    chave = (str(peca), nome)
+    velho = _animando.pop(chave, None)
+    if velho:
+        try:
+            peca.after_cancel(velho)
+        except Exception:
+            pass
+    inicio = time.perf_counter()
+
+    def anda():  # pelo relogio: num computador lento pula quadros, mas termina no tempo certo
+        x = 1 if duracao <= 0 else min(1, (time.perf_counter() - inicio) * 1000 / duracao)
+        try:
+            if not int(peca.tk.call("winfo", "exists", peca._w)):  # a de verdade: a janela que esta sumindo ja diz que nao existe
+                return
+            passo(suave(x))
+        except Exception:
+            _animando.pop(chave, None)
+            return
+        if x < 1:
+            _animando[chave] = peca.after(QUADRO, anda)
+        else:
+            _animando.pop(chave, None)
+            if fim:
+                fim()
+    anda()
+
+
+def surgir(j, duracao=160):
+    try:
+        j.attributes("-alpha", 0.0)
+    except Exception:
+        return
+    animar(j, "alfa", duracao, lambda x: j.attributes("-alpha", x))
+
+
+def sumir(j, destruir, duracao=120):
+    """Some aos poucos e depois chama destruir(). Se algo falhar, destroi na hora."""
+    try:
+        if not j.winfo_viewable():
+            raise RuntimeError
+        animar(j, "alfa", duracao, lambda x: j.attributes("-alpha", 1 - x), destruir)
+    except Exception:
+        destruir()
+
+
+def pulsar(rotulo, tom, fundo, periodo=1600):
+    """Bolinha que acende e apaga devagar sem parar (Monitoramento ativo). Um configure a cada 80 ms: custo desprezivel.
+    rotulo.tom muda a cor; rotulo.tom = None deixa parada."""
+    rotulo.tom, rotulo.fundo, rotulo.fase = tom, fundo, 0
+
+    def anda():
+        try:
+            if not rotulo.winfo_exists():
+                return
+            if rotulo.tom:
+                import math
+                rotulo.fase = (rotulo.fase + 80) % periodo
+                x = (1 + math.cos(2 * math.pi * rotulo.fase / periodo)) / 2  # 1 aceso, 0 apagado
+                rotulo.configure(text_color=misturar(rotulo.fundo, rotulo.tom, 0.25 + 0.75 * x))
+        except Exception:
+            return
+        rotulo.after(80, anda)
+    anda()
+
+
+def piscar(peca, tom="verde", duracao=1200):
+    """A borda acende na cor do tom e volta ao normal (carga que acabou de ficar pronta)."""
+    forte, normal = TONS[tom][1], BORDA
+    if not peca.winfo_viewable():
+        return
+    peca.piscando = True
+    peca.configure(border_width=2)
+
+    def acabou():
+        peca.piscando = False
+        peca.configure(border_width=1, border_color=normal)
+    animar(peca, "borda", duracao, lambda x: peca.configure(border_color=misturar(forte, normal, x)), acabou)
+
+
+def abrir_suave(peca, duracao=180):
+    """A peca (ja com o conteudo) cresce de 0 ate a altura natural."""
+    if not peca.winfo_toplevel().winfo_viewable():  # janela escondida: nao ha o que animar
+        return
+    peca.update_idletasks()
+    alvo = peca.winfo_reqheight()
+    if alvo <= 2:
+        return
+    peca.pack_propagate(False)
+    peca.configure(height=1)
+    animar(peca, "altura", duracao, lambda x: peca.configure(height=max(1, round(alvo * x))), lambda: peca.pack_propagate(True))
+
+
+def contar(rotulo, valor, formato, duracao=350):
+    """O numero do rotulo corre do valor anterior ate o novo. formato(numero) -> texto."""
+    antes = getattr(rotulo, "valor", 0) or 0
+    rotulo.valor = valor
+    if valor is None or not rotulo.winfo_viewable() or valor == antes:
+        animar(rotulo, "conta", 0, lambda x: None)  # cancela a anterior
+        rotulo.configure(text=formato(valor))
+        return
+    animar(rotulo, "conta", duracao, lambda x: rotulo.configure(text=formato(antes + (valor - antes) * x if x < 1 else valor)))
+
+
+def deslizar(barra, alvo, duracao=400):
+    """Barra de progresso que anda suave ate 'alvo' (0 a 1)."""
+    antes = barra.get()
+    animar(barra, "barra", duracao, lambda x: barra.set(antes + (alvo - antes) * x))
+
+
+def destacar_ao_passar(peca, partes=(), cor_passando=None, cor_normal=None, ativo=lambda: True):
+    """Borda mais forte com o mouse em cima. Olha onde o mouse esta para nao piscar ao passar de uma parte para outra."""
+    cor_passando, cor_normal = cor_passando or SUAVE, cor_normal or BORDA
+
+    def dentro():
+        x, y = peca.winfo_pointerxy()
+        return peca.winfo_rootx() <= x < peca.winfo_rootx() + peca.winfo_width() and peca.winfo_rooty() <= y < peca.winfo_rooty() + peca.winfo_height()
+
+    def entrou(e):
+        if ativo():
+            animar(peca, "borda", 120, lambda x: peca.configure(border_color=misturar(cor_normal, cor_passando, x)))
+
+    def saiu(e):
+        if ativo() and not dentro():
+            animar(peca, "borda", 160, lambda x: peca.configure(border_color=misturar(cor_passando, cor_normal, x)))
+    for w in (peca, *partes):
+        w.bind("<Enter>", entrou, add="+")
+        w.bind("<Leave>", saiu, add="+")
+    return entrou, saiu

@@ -181,7 +181,8 @@ class Central:
         self.pagina, self.sel, self.cliquei = "cargas", None, 0
         self.sinal_em = 0  # quando dar o proximo sinal de vida
         self.parado, self.chamei = {}, set()  # o que espera a pessoa e desde quando; o que ja foi para o celular
-        self.cartoes, self.acoes, self.ordem, self.detalhe = {}, {}, [], ""  # cartoes: carga -> (quadro, o que ele mostra)
+        self.cartoes, self.acoes, self.ordem, self.detalhe = {}, {}, [], ""
+        self.codigos, self.abrindo, self.fila_da_vez = {}, None, None  # situacao anterior de cada carga (para piscar a que ficou pronta); cartao que acabou de ser aberto  # cartoes: carga -> (quadro, o que ele mostra)
         self.coladas = []  # cargas coladas no WhatsApp, avisadas pelo whatsapp.py
         self.hist = historico.ler(base)  # tudo o que ja foi emitido
         self.zap, self.ensaio, self.j_avisos, self.j_zap, self.alertei, self.copiei = None, None, None, None, 0, None
@@ -215,8 +216,11 @@ class Central:
 
         self.faixa = ctk.CTkFrame(meio, corner_radius=8)
         self.faixa.pack(fill="x", pady=(12, 0))
+        self.ponto = ctk.CTkLabel(self.faixa, text="\u25CF", font=v.fonte(13), width=12, height=0)
+        self.ponto.pack(side="left", padx=(14, 0), pady=9)
+        v.pulsar(self.ponto, None, v.TONS["verde"][0])
         self.luz = v.texto(self.faixa, "", 13, True, wraplength=620)
-        self.luz.pack(side="left", padx=14, pady=9)
+        self.luz.pack(side="left", padx=(8, 14), pady=9)
         self.b_login = v.botao(self.faixa, "Abrir Contas", self.contas, height=28)
 
         self.faixa_sefaz = ctk.CTkFrame(meio, corner_radius=8)
@@ -277,8 +281,9 @@ class Central:
                 self.t_emitidas = t
             for w in (q, *q.winfo_children()):
                 w.bind("<Button-1>", lambda e, a=acao: a())
-                w.bind("<Enter>", lambda e, q=q: q.configure(fg_color=v.LATERAL_ITEM))
-                w.bind("<Leave>", lambda e, q=q, n=nome: q.configure(fg_color=v.LATERAL_ITEM if n == self.pagina else "transparent"))
+                w.bind("<Enter>", lambda e, q=q, n=nome: n != self.pagina and v.animar(q, "fundo", 120, lambda x, q=q: q.configure(fg_color=v.misturar(v.LATERAL, v.LATERAL_ITEM, x))))
+                w.bind("<Leave>", lambda e, q=q, n=nome: n != self.pagina and v.animar(q, "fundo", 160, lambda x, q=q: q.configure(fg_color=v.misturar(v.LATERAL_ITEM, v.LATERAL, x)),
+                                                                                    lambda q=q, n=n: q.configure(fg_color=v.LATERAL_ITEM if n == self.pagina else "transparent")))
             self.menu[nome] = q
         self.menu["cargas"].configure(fg_color=v.LATERAL_ITEM)
         self.escuro = ctk.CTkSwitch(lado, text="Modo escuro", command=self.trocar_tema, font=v.fonte(12), text_color=v.LATERAL_TEXTO, progress_color=v.ACAO)
@@ -475,6 +480,9 @@ class Central:
         fundo, letra = v.TONS[tom]
         self.por(self.faixa, fg_color=fundo)
         self.por(self.luz, text=texto, text_color=letra)
+        self.ponto.fundo, self.ponto.tom = fundo, letra if tom == "verde" else None  # so pulsa com tudo em dia
+        if tom != "verde":
+            self.por(self.ponto, text_color=letra)
         if tom == "vermelho" and e.get("login") and self.vigia_ligado():
             self.b_login.pack(side="right", padx=8)
         else:
@@ -990,10 +998,12 @@ class Central:
             self.sel = None
             self.mostrar(self.ordem)
         else:
+            self.abrindo = n
             self.escolher(n)
 
     def mostrar(self, ordem):
         """Um cartao por carga. So refaz o cartao que mudou."""
+        self.fila_da_vez = None
         if self.sel is None:
             self.acoes, self.detalhe = {}, ""
         for n in [n for n in self.cartoes if n not in ordem]:
@@ -1002,6 +1012,7 @@ class Central:
             conteudo = self.conteudo(n)
             if n not in self.cartoes:
                 q = ctk.CTkFrame(self.lista, fg_color=v.CARTAO, corner_radius=12, border_width=1, border_color=v.BORDA)
+                q.passar = v.destacar_ao_passar(q, ativo=lambda n=n, q=q: n != self.sel and not getattr(q, "piscando", False))
                 self.cartoes[n] = (q, None)
             q, antes = self.cartoes[n]
             if antes != conteudo:
@@ -1013,6 +1024,11 @@ class Central:
             for n in ordem:
                 self.cartoes[n][0].pack(fill="x", pady=(0, 10), padx=(0, 8))
         self.ordem = ordem
+        for n in ordem:  # acabou de ficar pronta: a borda acende em verde uma vez
+            codigo = self.linhas[n][1][0]
+            if self.codigos.get(n) not in (None, "pronta", "feita") and codigo == "pronta" and n != self.sel:
+                v.piscar(self.cartoes[n][0])
+            self.codigos[n] = codigo
         if ordem:
             self.vazio.pack_forget()
         else:
@@ -1027,7 +1043,9 @@ class Central:
         envio = self.envio(n, c)[0] if codigo == "feita" and n not in self.desfazer else ""
         rotulo, tom = ("Emitindo", "amarelo") if emitindo else {"falta": ("Envio pendente", "amarelo"), "enviada": ("Enviada ao WhatsApp", "verde"), "grupo": ("Enviada ao WhatsApp", "verde"),
                                                                                   "indo": ("Enviando ao WhatsApp", "amarelo"), "incerto": ("Verificar envio", "amarelo")}.get(envio, (situ, TONS[codigo]))
-        fila = self.na_fila() if codigo != "feita" else []
+        if codigo != "feita" and self.fila_da_vez is None:
+            self.fila_da_vez = self.na_fila()  # uma leitura por desenho da lista, nao uma por cartao
+        fila = self.fila_da_vez if codigo != "feita" else []
         if n in fila and self.furou(n) and len(fila) > 1 and not emitindo:
             rotulo = f'Prioridade  •  {rotulo}'
         presa = self.presa(n) if codigo in ("pronta", "aguarde", "parada", "baixar") and not emitindo else ""
@@ -1111,6 +1129,8 @@ class Central:
         for w in q.winfo_children():
             w.destroy()
         aberto = botoes is not None
+        v.animar(q, "borda", 0, lambda x: None)  # para o brilho da borda: quem manda agora e o cartao
+        q.piscando = False
         q.configure(border_width=2 if aberto else 1, border_color=v.ACAO if aberto else v.BORDA)
         cima = ctk.CTkFrame(q, fg_color="transparent", cursor="hand2")
         cima.pack(fill="x", padx=16, pady=12)
@@ -1121,13 +1141,18 @@ class Central:
         v.texto(nomes, motorista, 15, True).pack(fill="x")
         v.texto(nomes, linha, 12, cor=v.SUAVE).pack(fill="x", pady=(2, 0))
         self.clicavel(cima, lambda e: self.clicar(n))
+        for w in self.partes(cima):
+            w.bind("<Enter>", q.passar[0], add="+")
+            w.bind("<Leave>", q.passar[1], add="+")
         if not aberto:
             return
         self.detalhe, self.acoes = "\n".join(avisos), {}
+        corpo = ctk.CTkFrame(q, fg_color="transparent", corner_radius=0)
+        corpo.pack(fill="x", padx=2, pady=(0, 2))
         for a in avisos:
-            v.texto(q, a, 13, cor=v.SUAVE, wraplength=700).pack(fill="x", padx=18, pady=(0, 6))
-        baixo = ctk.CTkFrame(q, fg_color="transparent", height=1)
-        baixo.pack(fill="x", padx=16, pady=(4, 14))
+            v.texto(corpo, a, 13, cor=v.SUAVE, wraplength=700).pack(fill="x", padx=16, pady=(0, 6))
+        baixo = ctk.CTkFrame(corpo, fg_color="transparent", height=1)
+        baixo.pack(fill="x", padx=14, pady=(4, 12))
         rotulos = {"continuar": ("Continuar emissão", self.preencher), "emitir": ("Emitir CT-e e MDF-e", self.preencher), "mesmo": ("Emitir mesmo assim", self.preencher), "baixar": ("Baixar XML", self.baixar),
                    "todos": ("Baixar todos os XMLs", self.baixar_todos), "pasta": ("Abrir PDFs", lambda: os.startfile(self.pasta_placa())),
                    "whats": ("Enviar ao WhatsApp", self.whats), "chegou": ("Confirmar envio", self.chegou), "primeiro": ("Priorizar", self.primeiro), "pedir": ("Solicitar XMLs", self.pedir_xmls), "resolvida": ("Confirmar cancelamento", self.resolver),
@@ -1136,6 +1161,12 @@ class Central:
             t, acao = rotulos[nome]
             self.acoes[nome] = v.botao(baixo, t, acao, principal=i == 0 and nome in ("continuar", "emitir", "baixar", "whats", "pedir", "resolvida"), height=36)
             self.acoes[nome].pack(side="left", padx=(0, 8))
+        if self.abrindo == n:  # so quando a pessoa abre: o cartao aberto que se atualiza nao desliza de novo
+            self.abrindo = None
+            v.abrir_suave(corpo)
+
+    def partes(self, peca):
+        return [peca] + [x for w in peca.winfo_children() for x in self.partes(w)]
 
     def clicavel(self, peca, acao):
         peca.bind("<Button-1>", acao)

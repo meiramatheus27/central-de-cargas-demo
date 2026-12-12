@@ -98,6 +98,9 @@ class Janela:
             rotulo = v.texto(fila, nome, 12, anchor="center")
             rotulo.grid(row=1, column=i, pady=(6, 0))
             self.passos.append((bola, rotulo))
+        self.barra = ctk.CTkProgressBar(self.meio, height=4, corner_radius=2, progress_color=v.ACAO, fg_color=v.BORDA)
+        self.barra.set(0)
+        self.barra.pack(fill="x", padx=40, pady=(4, 0))
         self.frase = v.texto(self.meio, "Abrindo o GW...", 15, True, wraplength=540, anchor="center", justify="center")
         self.frase.pack(fill="x", padx=18, pady=(8, 18))
         self.b_detalhes = v.botao(j, "Ver detalhes", self.detalhes)
@@ -122,6 +125,9 @@ class Janela:
             fundo, letra = v.TONS["verde"] if feito else v.TONS["vermelho"] if agora and parou else (v.ACAO, "#FFFFFF") if agora else v.TONS["cinza"]
             bola.configure(text="\u2713" if feito else "!" if agora and parou else str(i + 1), fg_color=fundo, text_color=letra)
             rotulo.configure(font=v.fonte(12, agora), text_color=v.TEXTO if feito or agora else v.SUAVE)
+        if self.passos:  # a barra anda suave ate o passo atual
+            self.barra.configure(progress_color=v.TONS["vermelho"][1] if parou else v.ACAO)
+            v.deslizar(self.barra, min(1, self.atual / max(1, len(self.passos) - 1)))
 
     def acompanhar(self, linha):
         """Atualiza os passos e a frase com a linha que o programa escreveu."""

@@ -251,8 +251,11 @@ class Tela:
         self.registros = filtrar(self.tudo, self.de, self.ate, **self.escolhidos())
         validas = [r for r in self.registros if not r["cancelada"]]
         total = sum((valor(r) for r in validas), Decimal(0))
-        for nome, x in (("Frete total", reais(total)), ("Cargas", str(len(validas))), ("Frete médio", reais(total / len(validas)) if validas else "–"), ("Notas", str(sum(r["notas"] for r in validas)))):
-            self.numeros[nome].configure(text=x)
+        dinheiro = lambda x: "–" if x is None else reais(Decimal(str(round(x, 2))))
+        inteiro = lambda x: "–" if x is None else str(round(x))
+        for nome, x, formato in (("Frete total", float(total), dinheiro), ("Cargas", len(validas), inteiro),
+                                 ("Frete médio", float(total / len(validas)) if validas else None, dinheiro), ("Notas", sum(r["notas"] for r in validas), inteiro)):
+            v.contar(self.numeros[nome], x, formato)  # o numero corre ate o valor novo
         if any(self.escolhidos().values()) or self.menus["periodo"].get() != "Este mês":
             self.b_limpar.pack(side="right", padx=(0, 8))
         else:
