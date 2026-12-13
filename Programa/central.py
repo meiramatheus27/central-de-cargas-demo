@@ -796,7 +796,7 @@ class Central:
                 return
             self.zap, r = None, self.resposta_zap(proc)
             if r["ok"]:
-                self.aviso = f"Carga {n}: PDFs enviados ao WhatsApp."
+                pass  # o cartao ja mostra "Enviada ao WhatsApp" (o usuario nao quis o recado embaixo, 13/12/2026)
             else:
                 if emissao(self.base, n).get("zap") in ("enviando", "pedi"):  # o programa morreu sem dizer o que houve
                     emitir.anotar(self.base, n, zap="incerto" if emissao(self.base, n)["zap"] == "pedi" else "falhou")
@@ -805,7 +805,6 @@ class Central:
                     vez = int(e.get("zap_vez") or 0)
                     quando = datetime.now() + timedelta(minutes=REPETIR[vez])
                     emitir.anotar(self.base, n, zap_vez=vez + 1, zap_quando=quando.isoformat(timespec="seconds"))
-                    self.aviso = f"Carga {n}: envio ao WhatsApp não confirmado. Nova tentativa às {quando:%H:%M} ({vez + 1} de {len(REPETIR)})."
                     return
                 emitir.anotar(self.base, n, zap_vez=len(REPETIR) + 1)  # acabaram as tentativas
                 incerto = e.get("zap") == "incerto"
@@ -824,7 +823,6 @@ class Central:
                 continue
             emitir.anotar(self.base, n, zap="enviando")
             self.zap = (n, self.rodar_zap("enviar", n))
-            self.aviso = f"Carga {n}: enviando ao WhatsApp. Não feche a janela do navegador."
             return
 
     def whats_auto(self):
@@ -1076,11 +1074,26 @@ class Central:
             return
         self.cliquei = time.time()
         if n == self.sel:
-            self.sel = None
-            self.mostrar(self.ordem)
+            self.sem_pular(n, lambda: (setattr(self, "sel", None), self.mostrar(self.ordem)))
         else:
-            self.abrindo = n
-            self.escolher(n)
+            self.sem_pular(n, lambda: self.escolher(n))
+
+    def sem_pular(self, n, mudar):
+        """Abre ou fecha sem animar (o cartao crescendo fazia a lista tremer, 13/12/2026) e sem a lista pular: o cartao clicado fica no mesmo lugar da tela."""
+        q, tela = self.cartoes.get(n, (None,))[0], self.lista._parent_canvas
+        try:
+            antes = q.winfo_rooty() - tela.winfo_rooty()
+        except Exception:
+            antes = None
+        mudar()
+        q = self.cartoes.get(n, (None,))[0]
+        if antes is None or q is None or not q.winfo_exists():
+            return
+        self.lista.update_idletasks()
+        altura = self.lista.winfo_reqheight()
+        if altura > tela.winfo_height():
+            tela.configure(scrollregion=tela.bbox("all"))
+            tela.yview_moveto(max(0, q.winfo_y() - antes) / altura)
 
     def mostrar(self, ordem):
         """Um cartao por carga. So refaz o cartao que mudou."""
@@ -1229,11 +1242,11 @@ class Central:
             return
         self.detalhe, self.acoes = "\n".join(avisos), {}
         corpo = ctk.CTkFrame(q, fg_color="transparent", corner_radius=0)
-        corpo.pack(fill="x", padx=2, pady=(0, 2))
+        corpo.pack(fill="x", padx=3, pady=(0, 12))  # longe dos cantos arredondados: o quadro cobria a borda neles
         for a in avisos:
             v.texto(corpo, a, 13, cor=v.SUAVE, wraplength=700).pack(fill="x", padx=16, pady=(0, 6))
         baixo = ctk.CTkFrame(corpo, fg_color="transparent", height=1)
-        baixo.pack(fill="x", padx=14, pady=(4, 12))
+        baixo.pack(fill="x", padx=14, pady=(4, 2))
         rotulos = {"continuar": ("Continuar emissão", self.preencher), "emitir": ("Emitir CT-e e MDF-e", self.preencher), "mesmo": ("Emitir mesmo assim", self.preencher), "baixar": ("Baixar XML", self.baixar),
                    "todos": ("Baixar todos os XMLs", self.baixar_todos), "pasta": ("Abrir PDFs", lambda: os.startfile(self.pasta_placa())),
                    "whats": ("Enviar ao WhatsApp", self.whats), "chegou": ("Confirmar envio", self.chegou), "primeiro": ("Priorizar", self.primeiro), "pedir": ("Solicitar XMLs", self.pedir_xmls), "resolvida": ("Confirmar cancelamento", self.resolver),
@@ -1242,9 +1255,6 @@ class Central:
             t, acao = rotulos[nome]
             self.acoes[nome] = v.botao(baixo, t, acao, principal=i == 0 and nome in ("continuar", "emitir", "baixar", "whats", "pedir", "resolvida"), height=36)
             self.acoes[nome].pack(side="left", padx=(0, 8))
-        if self.abrindo == n:  # so quando a pessoa abre: o cartao aberto que se atualiza nao desliza de novo
-            self.abrindo = None
-            v.abrir_suave(corpo)
 
     def partes(self, peca):
         return [peca] + [x for w in peca.winfo_children() for x in self.partes(w)]
