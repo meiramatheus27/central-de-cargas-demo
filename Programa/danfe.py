@@ -17,36 +17,39 @@ import visual as v
 
 PASTAS = [Path(r"E:\Downloads"), Path.home() / "Downloads"]
 SITE = "https://meudanfe.com.br/"
-# Edge separado, so do Meu Danfe: o programa consegue fechar quando os XMLs chegam (o navegador da pessoa fica como esta)
-PERFIL = Path.home() / ".vigia-cargas" / "meudanfe"
-EDGES = [Path(os.environ.get(v, "")) / "Microsoft" / "Edge" / "Application" / "msedge.exe"
-         for v in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")]
+# Navegador separado, so do Meu Danfe: o programa consegue fechar quando os XMLs chegam (o navegador da pessoa fica como esta).
+# Chrome primeiro: o Edge segura o .xml como perigoso e espera um clique em Manter (visto em 12/12/2026); o Chrome baixa direto.
+PERFIL = Path.home() / ".vigia-cargas" / "meudanfe"  # o do Chrome fica ao lado, em meudanfe-chrome
+NAVEGADORES = [(Path(os.environ.get(v, "")) / pasta / "Application" / exe, sufixo)
+               for pasta, exe, sufixo in ((Path("Google") / "Chrome", "chrome.exe", "-chrome"), (Path("Microsoft") / "Edge", "msedge.exe", ""))
+               for v in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")]
 SEM_JANELA = 0x08000000
 
 
 def abrir_site():
-    """Abre o Meu Danfe no Edge proprio. Sem o Edge, usa o navegador padrao (e ai nao fecha sozinho)."""
-    edge = next((e for e in EDGES if e.is_file()), None)
-    if edge:
+    """Abre o Meu Danfe no Chrome proprio (ou no Edge proprio, sem Chrome). Sem nenhum, usa o navegador padrao (e ai nao fecha sozinho)."""
+    for exe, sufixo in NAVEGADORES:
+        if not exe.is_file():
+            continue
         try:
-            subprocess.Popen([str(edge), f"--user-data-dir={PERFIL}", "--no-first-run", "--no-default-browser-check",
+            subprocess.Popen([str(exe), f"--user-data-dir={PERFIL}{sufixo}", "--no-first-run", "--no-default-browser-check",
                               "--hide-crash-restore-bubble", "--new-window", SITE])
             return
         except OSError:
-            pass
+            continue
     webbrowser.open(SITE)
 
 
 def fechar_site():
-    """Fecha o Edge do Meu Danfe, se estiver aberto. Nao mexe em nenhum outro navegador."""
-    filtro = str(PERFIL).replace("'", "''")
-    cmd = ("Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | Where-Object { $_.CommandLine -and "
+    """Fecha o navegador do Meu Danfe (Chrome ou Edge), se estiver aberto. Nao mexe em nenhum outro."""
+    filtro = str(PERFIL).replace("'", "''")  # vale tambem para meudanfe-chrome
+    cmd = ("Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' or Name='chrome.exe'\" | Where-Object { $_.CommandLine -and "
            f"$_.CommandLine.Contains('{filtro}') -and $_.CommandLine -notmatch '--type=' }} | ForEach-Object {{ $_.ProcessId }}")
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True,
                            timeout=30, creationflags=SEM_JANELA)
         for pid in r.stdout.split():
-            if pid.isdigit():  # sem /F: o Edge fecha normalmente, como no X
+            if pid.isdigit():  # sem /F: o navegador fecha normalmente, como no X
                 subprocess.run(["taskkill", "/PID", pid], capture_output=True, timeout=15, creationflags=SEM_JANELA)
     except (OSError, subprocess.SubprocessError):
         pass
