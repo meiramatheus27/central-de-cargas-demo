@@ -1,8 +1,9 @@
 """Manda os PDFs do CT-e e do MDF-e para UM grupo do WhatsApp, pelo WhatsApp Web, num Edge so da Central (pedido do usuario em 11/12/2026).
 
 O usuario sabe que programa no WhatsApp vai contra as regras deles e pode bloquear o numero; por isso e so um grupo, so a carga que acabou de ser emitida.
-Regras: so manda se houver UMA conversa com EXATAMENTE o nome cadastrado e ela for um grupo. Nunca manda duas vezes: depois do clique em enviar,
-se nao der para ver a mensagem no grupo, fica "incerto" e quem olha e a pessoa.
+Regras: so manda se houver UMA conversa com EXATAMENTE o nome cadastrado e ela for um grupo. Antes de enviar, olha o grupo: o PDF que ja
+esta la (enviado ou ainda saindo) nao vai de novo. Assim a Central pode tentar outra vez quando o envio nao foi confirmado (pedido do usuario
+em 13/12/2026: ate 3 vezes; antes ficava com a pessoa).
 
     zap.py ensaio            conecta, abre o grupo e vai ate a hora de enviar um PDF de teste, SEM enviar
     zap.py enviar <carga>    manda os dois PDFs
@@ -142,11 +143,18 @@ def no_grupo(pagina, nome):
 def enviar(pagina, base, numero, arquivos, grupo):
     nomes = [a.stem for a in arquivos]
     abrir_grupo(pagina, grupo)
-    if all(no_grupo(pagina, n) for n in nomes):
-        return  # ja estao la
-    if any(no_grupo(pagina, n) for n in nomes):
-        raise Parou("um dos dois PDFs já está no grupo. Envie o outro à mão")
-    botao = anexar(pagina, arquivos)
+    if any(no_grupo(pagina, n) == 1 for n in nomes):  # de uma tentativa anterior, ainda saindo: espera antes de decidir
+        emitir.anotar(base, numero, zap="pedi")
+        fim = time.time() + 120
+        while time.time() < fim and any(no_grupo(pagina, n) == 1 for n in nomes):
+            pagina.wait_for_timeout(500)
+    faltam = [a for a in arquivos if not no_grupo(pagina, a.stem)]
+    if not faltam:
+        if all(no_grupo(pagina, n) == 2 for n in nomes):
+            return  # ja estao la
+        raise TimeoutError
+    nomes = [a.stem for a in faltam]
+    botao = anexar(pagina, faltam)
     if aberto(pagina)[0] != grupo:
         raise Parou("a conversa mudou antes de enviar")
     emitir.anotar(base, numero, zap="pedi")  # daqui em diante pode ter ido

@@ -51,6 +51,7 @@ OLHAR_SEFAZ = 300  # segundos entre uma olhada e outra no portal da SEFAZ
 PARADO = 120  # segundos parado esperando a pessoa antes de chamar no celular
 PRONTO, CHAMANDO = "tada.wav", "Windows Exclamation.wav"  # sons dos avisos
 ADIANTAR = 15  # minutos antes da liberacao em que o XML principal que falta ja e pedido (pedido do usuario em 12/12/2026)
+REPETIR = (2, 5, 10)  # minutos ate cada nova tentativa de envio ao WhatsApp nao confirmado (pedido do usuario em 13/12/2026: 3 vezes)
 FALTAR = 10  # quantos XMLs podem faltar na emissao automatica, se a pessoa nao mudar
 
 
@@ -761,7 +762,15 @@ class Central:
         for p in (self.base / "Programa" / "emissao").glob("*.json"):
             z = vigia.ler_json(p, {}).get("zap")
             if z in ("enviando", "pedi"):
-                emitir.anotar(self.base, p.stem, zap="fila" if z == "enviando" else "incerto")
+                emitir.anotar(self.base, p.stem, zap="fila" if z == "enviando" else "incerto")  # o incerto entra nas novas tentativas
+
+    def repetir_zap(self, e, mais=False):
+        """Falhou ou nao confirmou e ainda tem tentativa: a proxima ja confere o grupo e manda so o que nao chegou. So cargas das ultimas 24 horas. mais=True: ainda cabe marcar outra tentativa."""
+        try:
+            recente = datetime.now() - datetime.fromisoformat(e.get("mdfe_em") or "") < timedelta(hours=24)
+        except ValueError:
+            recente = False
+        return e.get("zap") in ("incerto", "falhou") and not e.get("whatsapp") and recente and int(e.get("zap_vez") or 0) < len(REPETIR) + (not mais) and zap.ligado(self.base)
 
     def rodar_zap(self, *args):
         return subprocess.Popen([str(Path(sys.executable).with_name("python.exe")), str(PROGRAMA / "zap.py"), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -791,16 +800,27 @@ class Central:
             else:
                 if emissao(self.base, n).get("zap") in ("enviando", "pedi"):  # o programa morreu sem dizer o que houve
                     emitir.anotar(self.base, n, zap="incerto" if emissao(self.base, n)["zap"] == "pedi" else "falhou")
-                incerto = emissao(self.base, n).get("zap") == "incerto"
+                e = emissao(self.base, n)
+                if self.repetir_zap(e, mais=True):  # sem chamar a pessoa: a proxima tentativa confere o grupo antes
+                    vez = int(e.get("zap_vez") or 0)
+                    quando = datetime.now() + timedelta(minutes=REPETIR[vez])
+                    emitir.anotar(self.base, n, zap_vez=vez + 1, zap_quando=quando.isoformat(timespec="seconds"))
+                    self.aviso = f"Carga {n}: envio ao WhatsApp não confirmado. Nova tentativa às {quando:%H:%M} ({vez + 1} de {len(REPETIR)})."
+                    return
+                emitir.anotar(self.base, n, zap_vez=len(REPETIR) + 1)  # acabaram as tentativas
+                incerto = e.get("zap") == "incerto"
                 motivo = "envio ao WhatsApp não confirmado. Verifique o grupo antes de reenviar" if incerto else f"PDFs não enviados ao WhatsApp: {r['erro']}"
                 self.aviso = f"Carga {n}: {motivo}."
                 self.avisar("WhatsApp", self.aviso, CHAMANDO, f"Carga {n}: " + ("envio ao WhatsApp não confirmado. Verifique o grupo antes de reenviar." if incerto else re.sub(r' "[^"]*"', "", f"PDFs não enviados ao WhatsApp: {r['erro']}.")))
             return
         if not zap.ligado(self.base):
             return
-        for n in sorted((n for n in self.todas if n not in self.desfazer and emissao(self.base, n).get("zap") == "fila"), key=int):
+        agora = datetime.now().isoformat(timespec="seconds")
+        def vez_de(e):
+            return e.get("zap") == "fila" or (self.repetir_zap(e) and (e.get("zap_quando") or "") <= agora)
+        for n in sorted((n for n in self.todas if n not in self.desfazer and vez_de(emissao(self.base, n))), key=int):
             if not self.envio(n, self.todas[n][0])[1]:
-                emitir.anotar(self.base, n, zap="falhou")  # faltou um PDF: fica no botao de sempre
+                emitir.anotar(self.base, n, zap="falhou", zap_vez=len(REPETIR) + 1)  # faltou um PDF: fica no botao de sempre, sem nova tentativa
                 continue
             emitir.anotar(self.base, n, zap="enviando")
             self.zap = (n, self.rodar_zap("enviar", n))
@@ -1374,7 +1394,8 @@ class Central:
         e = emissao(self.base, n)
         arquivos = whatsapp.pdfs(self.base, c, e)
         z = e.get("zap")
-        return ("grupo" if z == "enviado" else "enviada" if e.get("whatsapp") else "indo" if z in ("fila", "enviando", "pedi") and zap.ligado(self.base) else "incerto" if z == "incerto" else "falta") if arquivos else "", arquivos
+        indo = z in ("fila", "enviando", "pedi") and zap.ligado(self.base) or self.repetir_zap(e)
+        return ("grupo" if z == "enviado" else "enviada" if e.get("whatsapp") else "indo" if indo else "incerto" if z == "incerto" else "falta") if arquivos else "", arquivos
 
     def chegou(self):
         n = self.escolhida()
