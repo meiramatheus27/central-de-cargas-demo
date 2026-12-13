@@ -21,17 +21,16 @@ function Get-Numero([string]$chave) { [int]$chave.Substring(25, 9) }
 
 if (-not (Test-Path -LiteralPath $Fonte)) { Write-Host "Pasta de origem não encontrada: $Fonte" -ForegroundColor Red; exit 1 }
 
-# --- Tabela de frete (le uma copia, funciona com a planilha aberta no Excel)
+# --- Tabela de frete: le o arquivo direto, sem copia na pasta temporaria (la o antivirus chegou a sumir com ela). Funciona com a planilha aberta no Excel
 function Read-TabelaFrete([string]$arquivo) {
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $tmp = Join-Path $env:TEMP ("frete_" + [guid]::NewGuid().ToString('N') + '.xlsx')
-    Copy-Item -LiteralPath $arquivo -Destination $tmp
-    $z = [IO.Compression.ZipFile]::OpenRead($tmp)
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem  # o FileSystem e usado tambem nos XMLs
+    $fs = [IO.File]::Open($arquivo, 'Open', 'Read', 'ReadWrite')
     try {
+        $z = New-Object IO.Compression.ZipArchive($fs, [IO.Compression.ZipArchiveMode]::Read)
         $ler = { param($n) $r = New-Object IO.StreamReader($z.GetEntry($n).Open()); try { $r.ReadToEnd() } finally { $r.Close() } }
         $textos = @(([xml](& $ler 'xl/sharedStrings.xml')).sst.si | ForEach-Object { $_.InnerText })
         $plan = [xml](& $ler 'xl/worksheets/sheet1.xml')
-    } finally { $z.Dispose(); Remove-Item -LiteralPath $tmp -Force }
+    } finally { if ($z) { $z.Dispose() }; $fs.Dispose() }
     $col = $null; $saida = @{}
     foreach ($r in $plan.worksheet.sheetData.row) {
         $h = @{}
@@ -56,6 +55,9 @@ function Read-TabelaFrete([string]$arquivo) {
     $saida
 }
 $tabela = $null; $erroTabela = ''; $lojasKm = [ordered]@{}
+# A Central traz a versao nova do OneDrive para Programa\tabela_frete.xlsx (vigia.tabela_local); sem ela, le a do OneDrive (pedido do usuario em 13/12/2026)
+$tabelaLocal = Join-Path $PSScriptRoot 'tabela_frete.xlsx'
+if ((Test-Path -LiteralPath $tabelaLocal) -and -not $PSBoundParameters.ContainsKey('ArquivoFrete')) { $ArquivoFrete = $tabelaLocal }
 try { $tabela = Read-TabelaFrete $ArquivoFrete } catch { $erroTabela = "Tabela de frete não lida: $($_.Exception.Message)" }
 
 # --- Placa antiga (ABC1234) = placa Mercosul (ABC1C34): o 5o caractere vira letra (0=A ... 9=J). So troca se a nova estiver em placas.csv

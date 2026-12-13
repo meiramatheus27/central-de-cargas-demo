@@ -124,7 +124,7 @@ def liberada_as(base, numero):
     arq = pasta_cargas(base) / f"{numero}.txt"
     m = re.search(r"(?m)^criada=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", arq.read_text(encoding="utf-8-sig"))
     criada = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S") if m else datetime.fromtimestamp(arq.stat().st_mtime)
-    minutos = ler_json(base / "Programa" / "vigia.json", {}).get("espera_emissao_minutos", 20)
+    minutos = ler_json(base / "Programa" / "vigia.json", {}).get("espera_emissao_minutos", 10)  # 10 desde 13/12/2026, pedido do usuario (antes 20)
     return criada + timedelta(minutes=float(minutos))
 
 
@@ -672,7 +672,44 @@ def procurar_novas(principal, base, conhecidas, conta=""):
 
 
 # ------------------------------------------------------- conferir e avisar
+TABELA_ONEDRIVE = Path.home() / "OneDrive" / "tabelafreteantt.xlsx"
+_copiando_tabela = []
+
+
+def tabela_local(base, espera=20):
+    """O conferir.ps1 le a tabela de frete de Programa\\tabela_frete.xlsx (pedido do usuario em 13/12/2026: a leitura pelo OneDrive falhou depois
+    de uma queda de internet). Aqui so se traz a versao nova do OneDrive, numa linha separada: se o OneDrive travar, a conferencia segue com a copia local."""
+    import shutil
+    import threading
+    import zipfile
+    local = base / "Programa" / "tabela_frete.xlsx"
+
+    def copiar():
+        try:
+            o = TABELA_ONEDRIVE.stat()
+            if local.exists() and local.stat().st_size == o.st_size and local.stat().st_mtime >= o.st_mtime:
+                return
+            tmp = local.with_name("tabela_frete.tmp")
+            shutil.copy2(TABELA_ONEDRIVE, tmp)
+            if zipfile.is_zipfile(tmp):
+                os.replace(tmp, local)
+            else:
+                tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        finally:
+            _copiando_tabela.clear()
+
+    if _copiando_tabela:  # a copia anterior ainda esta presa no OneDrive
+        return
+    _copiando_tabela.append(1)
+    linha = threading.Thread(target=copiar, daemon=True)
+    linha.start()
+    linha.join(espera)
+
+
 def conferir(base):
+    tabela_local(base)
     try:
         import limpeza
         limpeza.limpar(base)
@@ -827,6 +864,11 @@ def main():
                                   args=[f"--window-position={n * 500},{n * 60}"])
             contextos.append(ctx)
             paginas[conta] = ctx.pages[0] if ctx.pages else ctx.new_page()
+            for sobra in ctx.pages[1:]:  # abas restauradas pelo Edge depois de fechado a forca (13/12/2026): so uma e usada
+                try:
+                    sobra.close()
+                except Exception:
+                    pass
             navegador.tela_cheia(paginas[conta])
             if len(cfg["contas"]) > 1:
                 lados[conta] = f" ({n + 1}ª janela que abriu)"
