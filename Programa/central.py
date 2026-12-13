@@ -27,6 +27,7 @@ except ImportError:  # computador novo, sem a biblioteca do visual
 import avisos
 import cofre
 import complementar
+import computador
 import conversa
 import danfe
 import emitir
@@ -34,6 +35,7 @@ import frota
 import gw
 import historico
 import limpeza
+import pacote
 import relatorio
 import vigia
 import visual as v
@@ -188,11 +190,32 @@ class Central:
         self.zap, self.ensaio, self.j_avisos, self.j_zap, self.alertei, self.copiei = None, None, None, None, 0, None
         self.retomar_zap()
         self.caiu, self.religadas = None, []  # quando o vigia caiu e quando foi religado
+        self.desde, self.outro, self.bati = time.time(), None, 0  # Central ligada em outro computador (computador.py)
+        self.ver_outro()
         self.desenhar()
         self.conferir()
-        if not self.vigia_ligado():
+        if not self.outro and not self.vigia_ligado():
             self.ligar_fn()
         self.ciclo()
+
+    def ver_outro(self):
+        """A cada minuto: renova o sinal deste computador e ve se a Central esta ligada em outro desde antes."""
+        if time.time() - self.bati < computador.RENOVAR:
+            return
+        self.bati, antes = time.time(), self.outro
+        try:
+            self.outro = computador.bater(self.base, self.desde)
+        except OSError:
+            return  # OneDrive fora agora: fica como estava
+        if self.outro and not antes:
+            if self.vigia_ligado():
+                (self.base / "Programa" / vigia.PARAR).touch()
+            if hasattr(self, "luz"):
+                vigia.avisar("Central em espera", f"A Central está ativa em {self.outro}. Monitoramento e emissões em espera neste computador.", CHAMANDO)
+        elif antes and not self.outro:
+            self.aviso = f"A Central em {antes} foi fechada. Monitoramento ativado neste computador."
+            if not self.vigia_ligado():
+                self.ligar_fn()
 
     def desenhar(self):
         r = self.raiz
@@ -464,7 +487,9 @@ class Central:
 
     def luz_do_vigia(self):
         e = vigia.ler_json(self.base / "Programa" / "vigia_agora.json", {})
-        if not self.vigia_ligado():
+        if self.outro:
+            texto, tom = f"Central ativa em {self.outro}  •  Monitoramento e emissões em espera neste computador", "amarelo"
+        elif not self.vigia_ligado():
             texto, tom = "Monitoramento desativado. Novas cargas não serão exibidas.", "vermelho"
         elif e.get("login"):
             texto, tom = f"Login necessário no Fast Delivery: {' e '.join(e['login'])}. Acesse pela janela do navegador ou cadastre a conta em Contas.", "vermelho"
@@ -497,7 +522,14 @@ class Central:
         self.aviso = "Emissões retomadas." if not agora else "Emissões pausadas." if self.gw is None else "Emissões pausadas. A emissão em andamento será concluída."
         self.atualizar()
 
+    def em_espera(self):
+        if self.outro:
+            messagebox.showinfo("Central em espera", f"A Central está ativa em {self.outro}.\n\nPara emitir neste computador, feche a Central de lá.", parent=self.raiz)
+        return bool(self.outro)
+
     def pode_emitir(self):
+        if self.em_espera():
+            return False
         return not pausada(self.base) or messagebox.askyesno("Emissões pausadas", "As emissões estão pausadas.\n\nDeseja emitir somente esta carga?", parent=self.raiz)
 
     # ---------------------------------------------------------- SEFAZ
@@ -629,6 +661,10 @@ class Central:
             elif numero not in ler_feitas(self.base) and messagebox.askyesno(
                     "CT-e da carga " + numero, f"O CT-e da carga {numero} foi salvo e transmitido?\n\nSim: a carga vai para Emitidas.\nNão: continua em Cargas.", parent=self.raiz):
                 gravar_feitas(self.base, ler_feitas(self.base) | {numero})
+        self.ver_outro()
+        if self.outro:
+            self.atualizar()
+            return
         self.religar()
         self.ver_coladas()
         self.ver_portal()
@@ -859,6 +895,11 @@ class Central:
                     historico.copiar(self.base)
                 except OSError:
                     vigia.registrar(self.base, "Não consegui fazer a cópia de segurança de hoje.")
+            if primeira:
+                try:
+                    pacote.montar(self.base)  # o instalador no OneDrive sempre com o programa de hoje
+                except OSError:
+                    vigia.registrar(self.base, "Não consegui atualizar o pacote de instalação.")
             try:
                 historico.levar(self.base)  # de hora em hora, na pasta escolhida pela pessoa
             except OSError:
@@ -1265,7 +1306,9 @@ class Central:
 
     def complementar(self):
         """Nao depende da carga escolhida: o formulario pergunta a empresa e o CT-e original."""
-        if self.gw is not None:
+        if self.em_espera():
+            pass
+        elif self.gw is not None:
             self.aviso = "Aguarde a conclusão da emissão em andamento."
             self.por(self.recado, text=self.aviso)
         elif self.j_compl is not None and self.j_compl.winfo_exists():
@@ -1353,6 +1396,8 @@ class Central:
             return
         if self.vigia_ligado():
             (self.base / "Programa" / vigia.PARAR).touch()
+        if not self.outro:
+            computador.sair(self.base)  # o outro computador ja pode assumir
         self.raiz.destroy()
 
 
