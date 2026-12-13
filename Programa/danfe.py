@@ -121,6 +121,15 @@ class Janela:
         self.raiz.clipboard_append(texto)
         self.raiz.update()
 
+    def acrescentar(self, itens):
+        """Outra carga precisa de XML com a janela aberta: entra no fim da fila (pedido do usuario em 12/12/2026)."""
+        tem = {i[2] for i in self.fila}
+        novos = [i for i in itens if i[2] not in tem and i[2] not in self.baixados.chaves()]
+        self.fila += novos
+        self.total += len(novos)
+        if novos:
+            self.mostrar()
+
     def recopiar(self):
         if self.atual:
             self.copiar_fn(self.atual[2])
@@ -150,7 +159,7 @@ class Janela:
             self.nota.configure(text=f"Carga {carga}  |  {placa}  |  Nota {int(k[25:34])}")
             self.chave.configure(text=k)
             self.dica.configure(text="A chave já está copiada. No site: cole com Ctrl+V, clique em BUSCAR e baixe o XML. "
-                                  "Quando o arquivo chegar, a próxima chave é copiada sozinha.")
+                                  "Se o navegador perguntar, clique em Manter. Quando o arquivo chegar, a próxima chave é copiada sozinha.")
             self.copiar_fn(k)
 
     def fim(self):

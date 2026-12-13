@@ -50,6 +50,7 @@ COMPLEMENTAR = "complementar"
 OLHAR_SEFAZ = 300  # segundos entre uma olhada e outra no portal da SEFAZ
 PARADO = 120  # segundos parado esperando a pessoa antes de chamar no celular
 PRONTO, CHAMANDO = "tada.wav", "Windows Exclamation.wav"  # sons dos avisos
+ADIANTAR = 15  # minutos antes da liberacao em que o XML principal que falta ja e pedido (pedido do usuario em 12/12/2026)
 FALTAR = 10  # quantos XMLs podem faltar na emissao automatica, se a pessoa nao mudar
 
 
@@ -172,7 +173,7 @@ class Central:
         self.ligar_fn = ligar_vigia or self._ligar_vigia
         self.resumo, self.linhas, self.tentadas = [], {}, set()
         self.conferindo, self.resultado, self.gw, self.todos, self.aviso = False, None, None, None, ""
-        self.limpar_ja, self.j_contas, self.j_compl, self.j_auto, self.j_copia = False, None, None, None, None
+        self.limpar_ja, self.j_contas, self.j_compl, self.j_auto, self.j_copia, self.j_danfe = False, None, None, None, None, None
         self.desfazer = vigia.ler_json(arquivo_desfazer(base), {})
         # SEFAZ no portal nacional: estado, desde, visto, svc (contingencia) e falhou (hora em que o site nao abriu)
         self.portal = vigia.ler_json(base / "Programa" / "sefaz.json", {})
@@ -376,8 +377,9 @@ class Central:
                 r[n, codigo] = f"Carga {n}: " + (f"{falta[0].lower()}{falta[1:]}. Corrija para liberar a emissão.{prazo}" if falta else "frete a verificar.")
             elif codigo == "semxml" and c["avisei"]:
                 r[n, codigo] = f"Carga {n}: XMLs não disponíveis no Fast Delivery. Solicite pela Central."
-            elif codigo == "baixar":
-                r[n, codigo] = f"Carga {n}: " + ("XML da nota principal pendente." if falta else "XMLs pendentes.")
+            elif self.adiantar(n):
+                hora = vigia.liberada_as(self.base, n)
+                r[n, "baixar"] = f"Carga {n}: " + ("XML da nota principal pendente." if falta else "XMLs pendentes.") + (f" Liberação às {hora:%H:%M}." if codigo == "aguarde" else "")
             elif codigo == "pronta" and not self.presa(n) and (not (auto and c["Empresa"] in emitir.SOZINHAS) or vigia.antiga(self.base, n)):
                 r[n, codigo] = f"Carga {n}: liberada para emissão. Clique em Emitir na Central."
         return r
@@ -932,29 +934,47 @@ class Central:
 
     def sozinha(self):
         """Emissao automatica: a proxima carga liberada comeca sozinha; com XML demais faltando, abre a pagina de baixar."""
-        if limite_xml(self.base) is None or self.gw is not None or self.conferindo or not self.vigia_ligado():
+        if limite_xml(self.base) is None or self.conferindo or not self.vigia_ligado():
             return
         estado = self.estado_sefaz()
         segura = not self.olhou or pausada(self.base) or estado == "fora" or estado is None and any(not self.presa(x) for x in self.esperando())  # com a SEFAZ caida, carga nova espera o teste
-        for n in sorted(self.todas, key=lambda n: (not self.furou(n), int(n))):  # a escolhida pela pessoa, depois a mais antiga
+        ordem = sorted(self.todas, key=lambda n: (not self.furou(n), int(n)))  # a escolhida pela pessoa, depois a mais antiga
+        for n in ordem if self.gw is None else []:  # primeiro o que pode sair agora: carga esperando XML nao segura a fila
             c, (codigo, _, falta) = self.todas[n]
             e = emissao(self.base, n)
-            if codigo in ("pronta", "baixar") and vigia.antiga(self.base, n) or codigo == "pronta" and self.presa(n):
+            if codigo != "pronta" or vigia.antiga(self.base, n) or self.presa(n):
                 continue  # quem decide e a pessoa
-            if codigo == "pronta" and not segura and not e.get("auto") and c["Empresa"] in emitir.SOZINHAS and emitir.vigia_em_dia(self.base, c["Empresa"]):
+            if not segura and not e.get("auto") and c["Empresa"] in emitir.SOZINHAS and emitir.vigia_em_dia(self.base, c["Empresa"]):
                 self.emitir(n, auto=True)
                 return
-            if codigo == "baixar" and not e.get("baixar") and not (self.todos is not None and self.todos.winfo_exists()):
-                emitir.anotar(self.base, n, baixar=datetime.now().isoformat(timespec="seconds"))  # abre uma vez so
-                minhas = {x["chave"] for x in notas_principais(self.base, n)}
-                chaves = [k for k in c["Faltam"] if k in minhas]
-                if falta and len(chaves) <= limite_xml(self.base):
-                    chaves = [falta]  # as outras podem faltar
-                    vigia.avisar("XML pendente", f"Carga {n} ({c['Placa']}): baixe o XML da nota {int(falta[25:34])}.")
-                else:
-                    vigia.avisar("XMLs pendentes", f"Carga {n} ({c['Placa']}): {len(chaves)} XMLs para baixar.")
-                self.abrir_baixar(n, chaves)
-                return
+        aberta = self.todos is not None and self.todos.winfo_exists()
+        if aberta and (self.j_danfe is None or self.j_danfe.terminou):
+            return  # a janela esta fechando: na proxima volta abre outra
+        novas = [n for n in ordem if self.adiantar(n) and not emissao(self.base, n).get("baixar") and not vigia.antiga(self.base, n)]
+        itens, linhas = [], []
+        for n in novas:
+            c, (codigo, _, falta) = self.todas[n]
+            emitir.anotar(self.base, n, baixar=datetime.now().isoformat(timespec="seconds"))  # pede uma vez so
+            minhas = {x["chave"] for x in notas_principais(self.base, n)}
+            chaves = [k for k in c["Faltam"] if k in minhas]
+            if falta and len(chaves) <= limite_xml(self.base):
+                chaves = [falta]  # as outras podem faltar
+            hora = f", liberação às {vigia.liberada_as(self.base, n):%H:%M}" if codigo == "aguarde" else ""
+            linhas.append(f"Carga {n} ({c['Placa']}): " + (f"XML da nota {int(chaves[0][25:34])}" if len(chaves) == 1 else f"{len(chaves)} XMLs") + hora)
+            itens += [(n, c["Placa"], k) for k in chaves]
+        if not itens:
+            return
+        vigia.avisar("XML pendente" if len(itens) == 1 else "XMLs pendentes", "Baixe no Meu Danfe. " + "; ".join(linhas) + ".")
+        if aberta:
+            self.j_danfe.acrescentar(itens)
+            self.todos.lift()
+        else:
+            self.abrir_lista(itens)
+
+    def adiantar(self, n):
+        """Hora de pedir o XML desta carga: ja liberada sem ele, ou faltando ADIANTAR minutos para liberar sem o da nota principal."""
+        c, (codigo, _, falta) = self.todas[n]
+        return codigo == "baixar" or codigo == "aguarde" and bool(falta) and datetime.now() >= vigia.liberada_as(self.base, n) - timedelta(minutes=ADIANTAR)
 
     # ---------------------------------------------------------- tela
     def atualizar(self):
@@ -1241,16 +1261,21 @@ class Central:
         self.por(self.recado, text=self.aviso)
 
     def baixar_todos(self):
+        n = self.escolhida()
         if self.todos is not None and self.todos.winfo_exists():
+            if self.j_danfe is not None and not self.j_danfe.terminou:
+                self.j_danfe.acrescentar([(n, self.todas[n][0]["Placa"], k) for k in self.linhas[n][0]["Faltam"]])
             self.todos.lift()
             return
-        n = self.escolhida()
         self.abrir_baixar(n, self.linhas[n][0]["Faltam"])
 
     def abrir_baixar(self, n, chaves):
-        placa = self.todas[n][0]["Placa"]
+        self.abrir_lista([(n, self.todas[n][0]["Placa"], k) for k in chaves])
+
+    def abrir_lista(self, itens):
+        """Uma janela so para os XMLs de todas as cargas paradas."""
         self.todos = v.janela(self.raiz, "Baixar no Meu Danfe", solta=True)
-        danfe.Janela(self.todos, [(n, placa, k) for k in chaves], self.baixados, ao_terminar=lambda: (self.conferir_fn(), True)[1])
+        self.j_danfe = danfe.Janela(self.todos, itens, self.baixados, ao_terminar=lambda: (self.conferir_fn(), True)[1])
         danfe.abrir_site()
 
     def preencher(self):
