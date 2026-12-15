@@ -84,15 +84,34 @@ def motivo(texto):
     return next((frase for procura, frase in FRASES if procura.search(texto)), "emissão interrompida. Veja o motivo na Central")
 
 
-# Botao dos avisos urgentes: abre o Area de Trabalho Remota do Chrome no celular, para resolver no notebook (ex.: baixar o XML no Meu Danfe)
+# Botao dos avisos urgentes: abre a Area de Trabalho Remota do Chrome no celular, para resolver no notebook (ex.: baixar o XML no Meu Danfe)
 ACESSO = "https://remotedesktop.google.com/access"
+# Botao Pausar emissoes (15/12/2026): o celular manda "pausar" num canal irmao, que a Central le a cada minuto (comandos).
+# So pausa: quem souber o nome do canal nao consegue emitir nem retomar nada. Retomar e na Central.
+PAUSAR = "pausar"
 
 
-def mandar(canal, texto, urgente=False):
-    """urgente: o ntfy toca mais forte e mostra o sinal de atencao. So para o que depende da pessoa."""
-    cabecalho = {"Title": "Central de Cargas", "User-Agent": "Mozilla/5.0", **({"Priority": "high", "Tags": "warning", "Actions": f"view, Abrir notebook, {ACESSO}"} if urgente else {})}
-    pedido = urllib.request.Request(f"{SERVIDOR}/{canal}", data=texto.encode("utf-8"), headers=cabecalho)
+def canal_comando(canal):
+    return f"{canal}-comando"
+
+
+def mandar(canal, texto, urgente=False, pausar=False):
+    """urgente: o ntfy toca mais forte, mostra o sinal de atencao e o botao Abrir notebook. So para o que depende da pessoa.
+    pausar: poe o botao Pausar emissoes. Vai em JSON para os acentos dos botoes chegarem certos."""
+    acoes = [{"action": "view", "label": "Abrir notebook", "url": ACESSO, "clear": True}] if urgente else []
+    if pausar:
+        acoes.append({"action": "http", "label": "Pausar emissões", "url": f"{SERVIDOR}/{canal_comando(canal)}", "method": "POST", "body": PAUSAR, "clear": True})
+    dados = {"topic": canal, "title": "Central de Cargas", "message": texto, **({"priority": 4, "tags": ["warning"]} if urgente else {}), **({"actions": acoes} if acoes else {})}
+    pedido = urllib.request.Request(SERVIDOR, data=json.dumps(dados, ensure_ascii=False).encode("utf-8"), headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"})
     urllib.request.urlopen(pedido, timeout=20).read()
+
+
+def comandos(canal, desde):
+    """Botoes apertados no celular desde 'desde' (hora unix): [(hora, id, texto)], do mais antigo para o mais novo."""
+    pedido = urllib.request.Request(f"{SERVIDOR}/{canal_comando(canal)}/json?poll=1&since={int(desde)}", headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(pedido, timeout=20) as r:
+        linhas = [json.loads(x) for x in r.read().decode("utf-8").splitlines() if x.strip()]
+    return sorted((int(m.get("time", 0)), m.get("id", ""), str(m.get("message", "")).strip().lower()) for m in linhas if m.get("event") == "message")
 
 
 def sinal(canal, vivo=True):
@@ -112,15 +131,17 @@ def hora(t):
         return None
 
 
-def celular(base, texto, urgente=False):
-    """Manda sem travar a tela. Se falhar, o aviso do Windows ja foi dado."""
+def celular(base, texto, urgente=False, pausar=None):
+    """Manda sem travar a tela. Se falhar, o aviso do Windows ja foi dado. pausar=None: o botao Pausar vai se as emissoes nao estiverem pausadas."""
     c = ler(base)
     if not c.get("celular") or not c.get("canal"):
         return
+    if pausar is None:
+        pausar = not vigia.ler_json(base / "Programa" / "vigia.json", {}).get("pausada")
 
     def trabalho():
         try:
-            mandar(c["canal"], texto, urgente)
+            mandar(c["canal"], texto, urgente, pausar)
         except Exception:
             vigia.registrar(base, "Não consegui mandar o aviso para o celular.")
 

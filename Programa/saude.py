@@ -1,0 +1,144 @@
+"""Janela Saude da Central (pedido do usuario em 15/12/2026): numa tela so, tudo de que a Central depende. Atualiza a cada 5 segundos.
+A Central manda as linhas que so ela sabe (monitoramento, SEFAZ, emissoes); aqui ficam as que saem dos arquivos."""
+import re
+import shutil
+from datetime import date, datetime, timedelta
+
+import customtkinter as ctk
+
+import avisos
+import limpeza
+import vigia
+import visual as v
+import zap
+
+CONTAS = ("Empresa A", "Empresa B")
+LEITURA_VELHA = 25  # minutos sem leitura de uma conta: amarelo (a leitura e a cada 10)
+DISCO_POUCO = 5  # GB livres
+
+
+def quando_log(dia, mes, hora, agora):
+    t = datetime.strptime(f"{agora.year}-{mes}-{dia} {hora}", "%Y-%m-%d %H:%M")
+    return t.replace(year=t.year - 1) if t > agora + timedelta(days=1) else t  # virada do ano
+
+
+def leituras(base, agora=None):
+    """{conta: (hora, cargas na lista)} da ultima leitura de cada conta no vigia.log."""
+    agora, r = agora or datetime.now(), {}
+    try:
+        with open(base / "Programa" / "vigia.log", "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 200_000))
+            linhas = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return r
+    for linha in linhas:
+        m = re.match(r"\[(\d\d)/(\d\d) (\d\d:\d\d):\d\d\] (.+?): (\d+) cargas? na lista", linha)
+        if m:
+            r[m[4]] = (quando_log(m[1], m[2], m[3], agora), int(m[5]))
+    return r
+
+
+def hora_ou_dia(t, agora):
+    return f"{t:%H:%M}" if t.date() == agora.date() else f"{t:%d/%m %H:%M}"
+
+
+def itens(base, agora=None):
+    """[(nome, situacao, tom)] do que sai dos arquivos."""
+    agora, saida, prog = agora or datetime.now(), [], base / "Programa"
+    lidas = leituras(base, agora)
+    for conta in CONTAS:
+        if conta in lidas:
+            t, q = lidas[conta]
+            velha = agora - t > timedelta(minutes=LEITURA_VELHA)
+            saida.append((f"Fast Delivery: {conta}", f"Última leitura: {hora_ou_dia(t, agora)}  •  {q} carga{'s' * (q != 1)} na lista", "amarelo" if velha else "verde"))
+        else:
+            saida.append((f"Fast Delivery: {conta}", "Nenhuma leitura registrada", "cinza"))
+
+    cfg = avisos.ler(base)
+    saida.append(("Notificações no celular", "Ativadas" if cfg.get("celular") and cfg.get("canal") else "Desativadas", "verde" if cfg.get("celular") else "amarelo"))
+    saida.append(("WhatsApp automático", "Ativado" if zap.ligado(base) else "Desativado", "verde" if zap.ligado(base) else "cinza"))
+
+    for empresa in CONTAS:
+        d = cfg.get("certificados", {}).get(empresa)
+        if not d:
+            saida.append((f"Certificado digital: {empresa}", "Vencimento não informado (Avisos)", "cinza"))
+            continue
+        dias = (date.fromisoformat(d) - agora.date()).days
+        texto = f"Vence em {date.fromisoformat(d):%d/%m/%Y}" + (f" ({dias} dia{'s' * (dias != 1)})" if dias >= 0 else " (VENCIDO)")
+        saida.append((f"Certificado digital: {empresa}", texto, "vermelho" if dias <= 7 else "amarelo" if dias <= avisos.ANTES else "verde"))
+
+    abertos = vigia.ler_json(prog / "mdfe_abertos.json", {})
+    for empresa in CONTAS:
+        x = abertos.get(empresa)
+        if not x:
+            continue
+        velhos = [m for m in x["abertos"] if (agora.date() - date.fromisoformat(m["data"])).days >= avisos.ABERTO]
+        texto = f"{len(x['abertos'])} em aberto" + (f", {len(velhos)} há {avisos.ABERTO} dias ou mais" if velhos else "") + f"  •  Consulta de {x['visto'][8:10]}/{x['visto'][5:7]}"
+        saida.append((f"MDF-e em aberto: {empresa}", texto, "amarelo" if velhos else "verde"))
+
+    local = base / "Copias de seguranca" / f"Dados {agora:%Y-%m-%d}.zip"
+    copia = vigia.ler_json(prog / "copia.json", {})
+    externa = f"  •  Externa: {hora_ou_dia(datetime.fromisoformat(copia['em']), agora)}" if copia.get("pasta") and copia.get("em") else "  •  Externa desativada"
+    atrasada = copia.get("pasta") and copia.get("em") and agora - datetime.fromisoformat(copia["em"]) > timedelta(days=1)
+    saida.append(("Cópia de segurança", ("Diária: feita hoje" if local.exists() else "Diária: ainda não feita hoje") + externa, "amarelo" if atrasada else "verde"))
+
+    tabela = prog / "tabela_frete.xlsx"
+    if tabela.exists():
+        saida.append(("Tabela de frete", f"Cópia local, versão de {hora_ou_dia(datetime.fromtimestamp(tabela.stat().st_mtime), agora)}", "verde"))
+    else:
+        saida.append(("Tabela de frete", "Sem cópia local: leitura direta do OneDrive", "amarelo"))
+
+    try:
+        xmls = sum(1 for _ in limpeza.XMLS.rglob("*.xml"))
+        saida.append(("XMLs no OneDrive", f"{xmls} arquivo{'s' * (xmls != 1)}  •  Usados saem 24 h após a emissão", "verde"))
+    except OSError:
+        saida.append(("XMLs no OneDrive", "Pasta não encontrada", "vermelho"))
+
+    livre = shutil.disk_usage(base).free / 1024 ** 3
+    saida.append(("Espaço livre no disco", f"{livre:.0f} GB".replace(".", ","), "amarelo" if livre < DISCO_POUCO else "verde"))
+    return saida
+
+
+DIREITA = ("Certificado", "MDF-e", "Cópia", "Tabela", "XMLs", "Espaço")  # coluna Prazos e arquivos; o resto fica em Funcionamento
+
+
+class Janela:
+    def __init__(self, janela, base, da_central):
+        """da_central: funcao que devolve as linhas que so a Central sabe."""
+        self.janela, self.base, self.da_central = janela, base, da_central
+        corpo = ctk.CTkFrame(janela, fg_color="transparent")
+        corpo.pack(fill="both", padx=20, pady=20)
+        self.colunas = []
+        for i, titulo in enumerate(("Funcionamento", "Prazos e arquivos")):
+            lado = ctk.CTkFrame(corpo, fg_color="transparent")
+            lado.grid(row=0, column=i, sticky="n", padx=(0 if i == 0 else 16, 0))
+            v.texto(lado, titulo, 13, True, cor=v.SUAVE).pack(fill="x", padx=4, pady=(0, 6))
+            q = v.cartao(lado)
+            q.pack(fill="x")
+            q.columnconfigure(1, weight=1)
+            self.colunas.append(q)
+        self.linhas = {}
+        self.atualizar()
+
+    def atualizar(self):
+        if not self.janela.winfo_exists():
+            return
+        try:
+            tudo = self.da_central() + itens(self.base)
+        except Exception as e:  # um arquivo sendo gravado agora: tenta na proxima volta
+            vigia.registrar(self.base, f"Saúde da Central: {str(e)[:100]}")
+            tudo = []
+        for nome, texto, tom in tudo:
+            if nome not in self.linhas:
+                q = self.colunas[nome.startswith(DIREITA)]
+                linha = len(q.grid_slaves(column=0))
+                v.texto(q, nome, 13).grid(row=linha, column=0, sticky="w", padx=(14, 12), pady=(10 if linha == 0 else 4, 4))
+                self.linhas[nome] = v.etiqueta(q, "", tom)
+                self.linhas[nome].grid(row=linha, column=1, sticky="e", padx=(0, 12), pady=(10 if linha == 0 else 4, 4))
+            fundo, letra = v.TONS[tom]
+            if self.linhas[nome].cget("text") != texto or self.linhas[nome].cget("fg_color") != fundo:
+                self.linhas[nome].configure(text=texto, fg_color=fundo, text_color=letra)
+        for q in self.colunas:
+            q.grid_rowconfigure(len(q.grid_slaves(column=0)), minsize=8)
+        self.janela.after(5000, self.atualizar)

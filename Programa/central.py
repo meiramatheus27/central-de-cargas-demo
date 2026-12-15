@@ -30,6 +30,7 @@ import complementar
 import computador
 import conversa
 import danfe
+import dia
 import emitir
 import frota
 import gw
@@ -37,6 +38,7 @@ import historico
 import limpeza
 import pacote
 import relatorio
+import saude
 import vigia
 import visual as v
 import whatsapp
@@ -53,6 +55,17 @@ PRONTO, CHAMANDO = "tada.wav", "Windows Exclamation.wav"  # sons dos avisos
 ADIANTAR = 15  # minutos antes da liberacao em que o XML principal que falta ja e pedido (pedido do usuario em 12/12/2026)
 REPETIR = (2, 5, 10)  # minutos ate cada nova tentativa de envio ao WhatsApp nao confirmado (pedido do usuario em 13/12/2026: 3 vezes)
 FALTAR = 10  # quantos XMLs podem faltar na emissao automatica, se a pessoa nao mudar
+OUVIR = 60  # segundos entre uma olhada e outra nos botoes apertados no celular (Pausar emissoes)
+ACORDADO = {"sim": False}  # o Windows aceitou nao entrar em modo de espera sozinho enquanto a Central estiver aberta
+
+
+def manter_acordado():
+    """Pedido do usuario em 15/12/2026: sem modo de espera por tempo parado enquanto a Central estiver aberta (o acesso remoto pelo celular
+    precisa do notebook acordado). Fechar a tampa continua suspendendo. A tela pode apagar e bloquear. Vale ate o programa fechar."""
+    try:
+        ACORDADO["sim"] = bool(ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001))  # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    except (AttributeError, OSError):
+        ACORDADO["sim"] = False
 
 
 # ------------------------------------------------------------------ regras
@@ -175,6 +188,7 @@ class Central:
         self.resumo, self.linhas, self.tentadas = [], {}, set()
         self.conferindo, self.resultado, self.gw, self.todos, self.aviso = False, None, None, None, ""
         self.limpar_ja, self.j_contas, self.j_compl, self.j_auto, self.j_copia, self.j_danfe = False, None, None, None, None, None
+        self.j_saude, self.j_dia, self.ouvi, self.ouvido = None, None, 0, None  # ouvido: botoes do celular que chegaram e ainda nao foram vistos
         self.desfazer = vigia.ler_json(arquivo_desfazer(base), {})
         # SEFAZ no portal nacional: estado, desde, visto, svc (contingencia) e falhou (hora em que o site nao abriu)
         self.portal = vigia.ler_json(base / "Programa" / "sefaz.json", {})
@@ -292,7 +306,8 @@ class Central:
                                           ("compl", "\uE710", "CT-e complementar", self.complementar), ("auto", "\uE945", "Emissão automática", self.automatica),
                                           ("zap", "\uE724", "WhatsApp", self.whats_auto), ("avisos", "\uEA8F", "Avisos", self.abrir_avisos), ("copia", "\uE74E", "Cópia de segurança", self.abrir_copia), (None,) * 4,
                                           ("frota", "\uE77B", "Caminhões e motoristas", lambda: self.ir("frota")),
-                                          ("resumo", "\uE8A5", "Resumo das notas", self.abrir_resumo), ("relatorio", "\uE9D2", "Relatórios", lambda: self.ir("relatorio")), ("contas", "\uE72E", "Contas", self.contas)):
+                                          ("resumo", "\uE8A5", "Resumo das notas", self.abrir_resumo), ("relatorio", "\uE9D2", "Relatórios", lambda: self.ir("relatorio")), ("dia", "\uE787", "Resumo do dia", self.abrir_dia),
+                                          ("saude", "\uE95E", "Saúde da Central", self.abrir_saude), ("contas", "\uE72E", "Contas", self.contas)):
             if not nome:
                 ctk.CTkFrame(lado, height=1, fg_color=v.LATERAL_ITEM).pack(fill="x", padx=18, pady=12)
                 continue
@@ -433,6 +448,94 @@ class Central:
         if agora - marcado < timedelta(hours=2) and cfg.get("resumo_em", "") < dia:
             avisos.guardar(self.base, resumo_em=dia)
             avisos.celular(self.base, self.resumo_do_dia(agora))
+
+    def resumo_no_pc(self, agora=None):
+        """Na hora do resumo diario, um aviso no Windows com os valores do dia (no celular vai so a quantidade). Uma vez por dia."""
+        cfg, agora = avisos.ler(self.base), agora or datetime.now()
+        hora = cfg.get("resumo", avisos.RESUMO)
+        if not hora:
+            return
+        marcado = datetime.combine(agora.date(), datetime.strptime(hora, "%H:%M").time())
+        if marcado <= agora < marcado + timedelta(hours=2) and cfg.get("resumo_pc_em", "") < agora.date().isoformat():
+            avisos.guardar(self.base, resumo_pc_em=agora.date().isoformat())
+            vigia.avisar("Resumo do dia", dia.frase(self.base, agora.date()) + " Detalhes em Resumo do dia.")
+
+    def ouvir_celular(self):
+        """Botao Pausar emissoes dos avisos do celular: olha a cada minuto, sem travar a tela."""
+        if self.ouvido is not None:
+            lidos, self.ouvido = self.ouvido, None
+            self.atender(lidos)
+        cfg = avisos.ler(self.base)
+        if not cfg.get("celular") or not cfg.get("canal") or time.time() - self.ouvi < OUVIR:
+            return
+        self.ouvi = time.time()
+        if not cfg.get("comando_em"):  # primeira vez: o que foi apertado antes nao vale
+            avisos.guardar(self.base, comando_em=int(time.time()), comando_ids=[])
+            return
+
+        def trabalho():
+            try:
+                self.ouvido = avisos.comandos(cfg["canal"], cfg["comando_em"])
+            except Exception:
+                pass  # sem internet: tenta no proximo minuto
+
+        threading.Thread(target=trabalho, daemon=True).start()
+
+    def atender(self, lidos):
+        cfg = avisos.ler(self.base)
+        em, ids = cfg.get("comando_em", 0), set(cfg.get("comando_ids", []))
+        novos = [(t, i, texto) for t, i, texto in lidos if t > em or t == em and i not in ids]
+        if not novos:
+            return
+        ultimo = max(t for t, _, _ in novos)
+        avisos.guardar(self.base, comando_em=ultimo, comando_ids=[i for t, i, _ in lidos if t == ultimo])
+        if not any(texto == avisos.PAUSAR for _, _, texto in novos):
+            return
+        if pausada(self.base):
+            avisos.celular(self.base, "As emissões já estavam pausadas. Para retomar, use Retomar emissões na Central.", pausar=False)
+            return
+        self.pausar()
+        self.aviso = f"Emissões pausadas pelo celular às {datetime.now():%H:%M}." + (" A emissão em andamento será concluída." if self.gw is not None else "")
+        vigia.avisar("Emissões pausadas", "Pausa solicitada pelo celular. Para retomar, clique em Retomar emissões.", CHAMANDO)
+        avisos.celular(self.base, "Emissões pausadas." + (" A emissão em andamento será concluída." if self.gw is not None else "") + " Para retomar, use Retomar emissões na Central.", pausar=False)
+
+    def saude_central(self):
+        """Linhas da janela Saude que so a Central sabe: [(nome, situacao, tom)]."""
+        e, r = vigia.ler_json(self.base / "Programa" / "vigia_agora.json", {}), []
+        if self.outro:
+            r.append(("Monitoramento", f"Em espera: Central ativa em {self.outro}", "amarelo"))
+        elif not self.vigia_ligado():
+            r.append(("Monitoramento", "Desativado", "vermelho"))
+        elif e.get("login"):
+            r.append(("Monitoramento", "Login necessário: " + " e ".join(e["login"]), "vermelho"))
+        elif e.get("falhou"):
+            r.append(("Monitoramento", "Falha ao consultar: " + " e ".join(e["falhou"]), "amarelo"))
+        else:
+            r.append(("Monitoramento", "Ativo", "verde"))
+        estado = self.estado_sefaz()
+        nome, tom = {"fora": ("Indisponível", "vermelho"), "instavel": ("Instável", "amarelo")}.get(estado, ("Disponível", "verde") if estado else ("Sem consulta recente", "cinza"))
+        r.append(("SEFAZ", nome + (f"  •  Consulta às {self.portal['visto'][11:16]}" if self.portal.get("visto") else ""), tom))
+        if pausada(self.base):
+            r.append(("Emissões", f"Pausadas desde {pausada(self.base)[11:16]}", "amarelo"))
+        else:
+            r.append(("Emissões", "Automáticas ativadas" if limite_xml(self.base) is not None else "Automáticas desativadas", "verde" if limite_xml(self.base) is not None else "cinza"))
+        r.append(("Emissão em andamento", "Nenhuma" if self.gw is None else "CT-e complementar" if self.gw[0] == COMPLEMENTAR else f"Carga {self.gw[0]}", "cinza" if self.gw is None else "verde"))
+        r.append(("Modo de espera", "Bloqueado (fechar a tampa ainda suspende)" if ACORDADO["sim"] else "Não foi possível bloquear", "verde" if ACORDADO["sim"] else "amarelo"))
+        return r
+
+    def abrir_saude(self):
+        if self.j_saude is not None and self.j_saude.winfo_exists():
+            self.j_saude.lift()
+            return
+        self.j_saude = v.janela(self.raiz, "Saúde da Central")
+        saude.Janela(self.j_saude, self.base, self.saude_central)
+
+    def abrir_dia(self):
+        if self.j_dia is not None and self.j_dia.winfo_exists():
+            self.j_dia.lift()
+            return
+        self.j_dia = v.janela(self.raiz, "Resumo do dia")
+        dia.Janela(self.j_dia, self.base)
 
     def chamar_no_celular(self):
         """Avisa uma vez cada coisa que continua parada por 2 minutos."""
@@ -678,6 +781,8 @@ class Central:
         self.chamar_no_celular()
         self.dar_sinal()
         self.mandar_resumo()
+        self.resumo_no_pc()
+        self.ouvir_celular()
         self.cuidar()
 
     def tentar_sefaz(self):
@@ -1474,6 +1579,7 @@ def main():
             limpeza.arrumar(base)
             break
         time.sleep(0.5)
+    manter_acordado()
     Central(raiz, base, danfe.Baixados(danfe.PASTAS))
     raiz.after(100, lambda: raiz.state("zoomed"))  # depois que a janela aparece: antes, o CustomTkinter desfaz
     raiz.mainloop()

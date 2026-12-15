@@ -1,5 +1,5 @@
 ﻿# Organiza os XMLs de NF-e por empresa/placa/carga e mostra as notas que faltam.
-# So le a pasta de origem (OneDrive): nunca altera nem apaga nada nela.
+# So le a pasta de origem (OneDrive): este script nunca altera nem apaga nada nela. Os XMLs ja usados saem pelo limpeza.py (pedido do usuario em 15/12/2026).
 param(
     [string]$Fonte = "$env:USERPROFILE\OneDrive\XMLs",
     [string]$Base = (Split-Path -Parent $PSScriptRoot),
