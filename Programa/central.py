@@ -1042,6 +1042,10 @@ class Central:
             if falta and len(chaves) <= limite_xml(self.base):
                 chaves = [falta]  # as outras podem faltar
             hora = f", liberação às {vigia.liberada_as(self.base, n):%H:%M}" if codigo == "aguarde" else ""
+            # celular na hora, com o botao Abrir notebook (15/12/2026: a 0000 foi resolvida em 1 minuto e o aviso de 2 minutos parado nunca saiu)
+            self.chamei.add((n, "baixar"))
+            emitir.anotar(self.base, n, celular=[*emissao(self.base, n).get("celular", []), "baixar"])
+            avisos.celular(self.base, f"Carga {n}: " + ("XML da nota principal pendente" if falta else "XMLs pendentes") + (f". Liberação às {vigia.liberada_as(self.base, n):%H:%M}" if codigo == "aguarde" else "") + ". Baixe no Meu Danfe.", True)
             linhas.append(f"Carga {n} ({c['Placa']}): " + (f"XML da nota {int(chaves[0][25:34])}" if len(chaves) == 1 else f"{len(chaves)} XMLs") + hora)
             itens += [(n, c["Placa"], k) for k in chaves]
         if not itens:
