@@ -24,8 +24,6 @@ HORAS_SEM_CARGA = 24
 HORAS_PDF = 24  # PDFs de CT-e e MDF-e na pasta da placa
 HORAS_ONEDRIVE = 24  # XML no OneDrive que nao entrou em carga emitida, contadas da primeira vez que a Central o viu
 XMLS = Path.home() / "OneDrive" / "XMLs"
-ATALHOS_VELHOS = ("Baixar no Meu Danfe.cmd", "Conferir XMLs.cmd", "Vigiar Cargas.cmd", "Preencher CT-e.cmd", "CT-e complementar.cmd", "Resumo.html",
-                  "Programa/emitir.cmd", "Programa/complementar.cmd")
 
 
 class _Operacao(ctypes.Structure):
@@ -194,40 +192,3 @@ def tirar_vazias(base):
             if p.is_dir() and not any(p.iterdir()):
                 p.rmdir()
 
-
-def juntar(base):
-    """Organizacao pedida em 10/12/2026: os PDFs direto na pasta da placa; a OBS e os XMLs sem carga dentro de Programa."""
-    prog, sobras = base / "Programa", []
-
-    def mover(de, para):
-        if para.exists():
-            if para.read_bytes() == de.read_bytes():
-                sobras.append(de)
-            return  # mesmo nome e conteudo diferente: nao mexe
-        para.parent.mkdir(parents=True, exist_ok=True)
-        de.rename(para)
-
-    for placa in pastas_das_placas(base):
-        destinos = [(x, placa / x.name) for sub in ("CT-e", "MDF-e") for x in placa.glob(f"{sub}/*.pdf")]
-        destinos += [(x, prog / "Textos" / x.name) for x in placa.glob("Textos/* - obs-cte.txt")]
-        destinos += [(x, prog / "Sem carga" / placa.name / x.parent.name / x.name) for x in placa.glob("Sem carga/*/*.xml")]
-        for de, para in destinos:
-            try:
-                mover(de, para)
-            except OSError:
-                pass  # PDF aberto em outro programa: fica para a proxima vez que a Central abrir
-        sobras += placa.glob("Textos/* - anotacao.txt")
-    for x in sobras:
-        lixeira(x)
-    tirar_vazias(base)
-
-
-def arrumar(base):
-    """Deixa na pasta principal so a Central e as pastas das empresas. Chamado na abertura, com o vigia desligado."""
-    prog = base / "Programa"
-    for nome in ("Cargas", "motoristas.csv", "placas.csv"):
-        if (base / nome).exists() and not (prog / nome).exists():
-            (base / nome).rename(prog / nome)
-    for nome in ATALHOS_VELHOS:
-        lixeira(base / nome)
-    juntar(base)

@@ -62,7 +62,7 @@ def itens(base, agora=None):
     for empresa in CONTAS:
         d = cfg.get("certificados", {}).get(empresa)
         if not d:
-            saida.append((f"Certificado digital: {empresa}", "Vencimento não informado (Avisos)", "cinza"))
+            saida.append((f"Certificado digital: {empresa}", "Vencimento não informado (Configurações > Avisos)", "cinza"))
             continue
         dias = (date.fromisoformat(d) - agora.date()).days
         texto = f"Vence em {date.fromisoformat(d):%d/%m/%Y}" + (f" ({dias} dia{'s' * (dias != 1)})" if dias >= 0 else " (VENCIDO)")
@@ -94,6 +94,9 @@ def itens(base, agora=None):
         saida.append(("XMLs no OneDrive", f"{xmls} arquivo{'s' * (xmls != 1)}  •  Saem 24 h depois de chegar", "verde"))
     except OSError:
         saida.append(("XMLs no OneDrive", "Pasta não encontrada", "vermelho"))
+
+    soltos = sum(1 for _ in (prog / "Sem carga").glob("*/*/*.xml"))  # antes no Resumo das notas, que saiu do menu em 15/12/2026
+    saida.append(("XMLs sem carga", f"{soltos} nota{'s' * (soltos != 1)} sem carga no Fast Delivery  •  Saem em 24 h" if soltos else "Nenhum", "cinza" if soltos else "verde"))
 
     livre = shutil.disk_usage(base).free / 1024 ** 3
     saida.append(("Espaço livre no disco", f"{livre:.0f} GB".replace(".", ","), "amarelo" if livre < DISCO_POUCO else "verde"))

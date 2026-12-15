@@ -170,13 +170,13 @@ def alertas(base, hoje=None):
                           + (f" e mais {len(velhos) - 4}" if len(velhos) > 4 else "") + f". Consulta de {x['visto'][8:10]}/{x['visto'][5:7]}. Se a viagem terminou, encerre no GW."))
     copia = vigia.ler_json(base / "Programa" / "copia.json", {})
     if copia.get("pasta") and (hoje - date.fromisoformat(copia["em"][:10])).days >= SEM_COPIA:
-        saida.append(("copia", f"Cópia de segurança externa sem atualização desde {date.fromisoformat(copia['em'][:10]):%d/%m}. Conecte o pendrive ou verifique a pasta em Cópia de segurança."))
+        saida.append(("copia", f"Cópia de segurança externa sem atualização desde {date.fromisoformat(copia['em'][:10]):%d/%m}. Conecte o pendrive ou verifique a pasta em Configurações."))
     return saida
 
 
 class Janela:
-    def __init__(self, janela, base, ao_salvar=lambda: None):
-        self.janela, self.base, self.ao_salvar = janela, base, ao_salvar
+    def __init__(self, janela, base, ao_salvar=lambda: None, fechar=None):
+        self.janela, self.base, self.ao_salvar, self.fechar = janela, base, ao_salvar, fechar or janela.destroy
         c = ler(base)
         self.canal = c.get("canal") or "central-" + "".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(14))
         q = v.cartao(janela)
@@ -205,7 +205,7 @@ class Janela:
         baixo.pack(fill="x", padx=20, pady=16)
         self.b_salvar = v.botao(baixo, "Salvar", self.salvar, principal=True, width=110)
         self.b_salvar.pack(side="right")
-        v.botao(baixo, "Cancelar", janela.destroy, height=38, width=100).pack(side="right", padx=8)
+        v.botao(baixo, "Cancelar", self.fechar, height=38, width=100).pack(side="right", padx=8)
         self.recado = v.texto(baixo, "", 12, wraplength=210)
         self.recado.pack(side="left", padx=4)
 
@@ -259,5 +259,5 @@ class Janela:
                     vigia.registrar(self.base, "Não consegui cancelar o aviso de Central parada.")
 
             threading.Thread(target=cancelar, daemon=True).start()
-        self.janela.destroy()
+        self.fechar()
         self.ao_salvar()

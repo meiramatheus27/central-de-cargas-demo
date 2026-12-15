@@ -55,8 +55,8 @@ def apagar(conta):
 class Janela:
     """Uma linha por conta. A senha guardada nunca e mostrada: em branco = continua a mesma."""
 
-    def __init__(self, janela, empresas, ao_salvar=lambda: None):
-        self.janela, self.ao_salvar, self.linhas = janela, ao_salvar, {}
+    def __init__(self, janela, empresas, ao_salvar=lambda: None, fechar=None):
+        self.janela, self.ao_salvar, self.linhas, self.fechar = janela, ao_salvar, {}, fechar or janela.destroy
         import customtkinter as ctk  # so a Central precisa: o vigia e a emissao usam este arquivo sem janela
         import visual as v
         self.tons = v.TONS
@@ -107,7 +107,7 @@ class Janela:
         except OSError as e:
             messagebox.showerror("Contas", str(e), parent=self.janela)
             return
-        self.janela.destroy()
+        self.fechar()
         if mudar:
             self.ao_salvar()
 
