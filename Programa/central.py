@@ -1499,7 +1499,7 @@ class Central:
     def limpar_agora(self):
         if self.conferindo or self.gw is not None:
             self.aviso = "Aguarde a conclusão da operação em andamento e tente novamente."
-        elif messagebox.askyesno("Limpar emitidas", "Mover para a Lixeira os XMLs e textos de todas as cargas emitidas?\n\nOs PDFs de CT-e e MDF-e são mantidos.", parent=self.raiz):
+        elif messagebox.askyesno("Limpar emitidas", "Mover para a Lixeira os XMLs e textos de todas as cargas emitidas?\n\nOs PDFs de CT-e e MDF-e saem 24 horas depois de criados.", parent=self.raiz):
             self.limpar_ja, self.aviso = True, "XMLs e textos das cargas emitidas movidos para a Lixeira."
             self.conferir()
         self.atualizar()

@@ -91,7 +91,7 @@ def itens(base, agora=None):
 
     try:
         xmls = sum(1 for _ in limpeza.XMLS.rglob("*.xml"))
-        saida.append(("XMLs no OneDrive", f"{xmls} arquivo{'s' * (xmls != 1)}  •  Usados saem 24 h após a emissão", "verde"))
+        saida.append(("XMLs no OneDrive", f"{xmls} arquivo{'s' * (xmls != 1)}  •  Saem 24 h depois de chegar", "verde"))
     except OSError:
         saida.append(("XMLs no OneDrive", "Pasta não encontrada", "vermelho"))
 

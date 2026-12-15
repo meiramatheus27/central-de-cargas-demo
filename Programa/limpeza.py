@@ -1,11 +1,14 @@
 """Tira da pasta o que ja cumpriu seu papel. Tudo vai para a LIXEIRA do Windows, nada e apagado de vez.
 
-Carga emitida (ou cancelada): 1 dia depois saem os XMLs, os textos e o cadastro dela. Os PDFs de CT-e e MDF-e ficam.
+Carga emitida (ou cancelada): 1 dia depois saem os XMLs, os textos e o cadastro dela.
+PDFs de CT-e e MDF-e (pedido do usuario em 15/12/2026: outra equipe imprime): saem 24 horas depois de criados.
 XML que nunca entrou em carga nenhuma (Programa/Sem carga): sai 24 horas depois de chegar, ou na hora se for copia de um que ja esta numa carga.
 Se a carga dele aparecer depois, o conferir.ps1 copia de novo do OneDrive.
 OneDrive (pedido do usuario em 15/12/2026): o XML de nota de carga emitida sai tambem da pasta XMLs do OneDrive, junto com a limpeza da carga
-(24 horas depois: se a carga for cancelada no Fast Delivery, a substituta usa as mesmas notas). Vai para a Lixeira do OneDrive.
-Carga cancelada nao conta, e nota de carga ainda na lista nunca sai.
+(24 horas depois: se a carga for cancelada no Fast Delivery, a substituta usa as mesmas notas). Os outros (de outros caminhoes, rotas erradas:
+o Power Automate baixa tudo o que chega nos e-mails) saem 24 horas depois de a Central ve-los pela primeira vez, usados ou nao
+(contar da primeira vez que a Central viu, e nao da data do arquivo, protege as cargas lidas depois de dias com a Central fechada).
+Vai para a Lixeira do OneDrive. Nota de carga ainda na lista nunca sai.
 """
 import ctypes
 import json
@@ -18,6 +21,8 @@ from pathlib import Path
 import vigia
 
 HORAS_SEM_CARGA = 24
+HORAS_PDF = 24  # PDFs de CT-e e MDF-e na pasta da placa
+HORAS_ONEDRIVE = 24  # XML no OneDrive que nao entrou em carga emitida, contadas da primeira vez que a Central o viu
 XMLS = Path.home() / "OneDrive" / "XMLs"
 ATALHOS_VELHOS = ("Baixar no Meu Danfe.cmd", "Conferir XMLs.cmd", "Vigiar Cargas.cmd", "Preencher CT-e.cmd", "CT-e complementar.cmd", "Resumo.html",
                   "Programa/emitir.cmd", "Programa/complementar.cmd")
@@ -91,6 +96,7 @@ def limpar(base, agora=None, tudo=False):
             novas.add(x.stem)
     _acrescentar(limpas, sorted(novas - chaves_limpas))  # o conferir nao copia estas do OneDrive outra vez
     fora += [p for p in prog.glob("erro *.png") if agora - datetime.fromtimestamp(p.stat().st_mtime) >= timedelta(hours=horas)]
+    fora += [p for placa in pastas_das_placas(base) for p in placa.glob("*.pdf") if agora - datetime.fromtimestamp(p.stat().st_mtime) >= timedelta(hours=HORAS_PDF)]
     if fora:
         try:  # aprende o CNPJ das lojas antes de o XML sair
             import gw
@@ -103,7 +109,7 @@ def limpar(base, agora=None, tudo=False):
     tirar_vazias(base)
     guardar_usadas(base, usadas)
     try:
-        onedrive(base)
+        onedrive(base, agora=agora)
     except OSError as e:
         vigia.registrar(base, f"Não consegui limpar os XMLs do OneDrive ({e}).")
     return quantas
@@ -143,27 +149,38 @@ def das_copias(base):
     return chaves
 
 
-def onedrive(base, pasta=None):
-    """Apaga do OneDrive os XMLs ja usados. Nunca os de uma carga que ainda esta na lista. Devolve quantos sairam."""
-    pasta, arq = pasta or XMLS, arquivo_usadas(base)
-    if not pasta.exists() or not arq.exists():
+def onedrive(base, pasta=None, agora=None):
+    """Apaga do OneDrive os XMLs ja usados e os que chegaram ha mais de 24 horas. Nunca os de uma carga que ainda esta na lista. Devolve quantos sairam."""
+    pasta, arq, agora = pasta or XMLS, arquivo_usadas(base), agora or datetime.now()
+    if not pasta.exists():
         return 0
-    usadas = set(arq.read_text(encoding="utf-8-sig").split())
+    usadas = set(arq.read_text(encoding="utf-8-sig").split()) if arq.exists() else set()
     vivas = set()
     for txt in vigia.pasta_cargas(base).glob("*.txt"):
         vivas |= chaves_do_texto(txt.read_text(encoding="utf-8-sig"))
-    sairam = 0
+    arq_visto = base / "Programa" / "onedrive_visto.json"
+    visto, agora_txt = vigia.ler_json(arq_visto, {}), agora.isoformat(timespec="seconds")
+    ainda, usados, velhos = {}, 0, 0
     for x in pasta.rglob("*.xml"):
+        nome = str(x.relative_to(pasta))
+        primeira = ainda[nome] = visto.get(nome, agora_txt)
         m = re.search(r"\d{44}", x.name)
-        if m and m[0] in usadas and m[0] not in vivas:
-            try:
-                x.unlink()  # na pasta do OneDrive, vai para a Lixeira do OneDrive na internet
-                sairam += 1
-            except OSError:
-                pass  # aberto ou sincronizando: fica para a proxima limpeza
-    if sairam:
-        vigia.registrar(base, f"OneDrive: {sairam} XML(s) de cargas emitidas apagados (ficam na Lixeira do OneDrive).")
-    return sairam
+        if m and m[0] in vivas:
+            continue
+        usado = bool(m) and m[0] in usadas
+        if not usado and agora - datetime.fromisoformat(primeira) < timedelta(hours=HORAS_ONEDRIVE):
+            continue
+        try:
+            x.unlink()  # na pasta do OneDrive, vai para a Lixeira do OneDrive na internet
+        except OSError:
+            continue  # aberto ou sincronizando: fica para a proxima limpeza
+        del ainda[nome]
+        usados, velhos = usados + usado, velhos + (not usado)
+    if ainda != visto:
+        vigia.gravar(arq_visto, json.dumps(ainda, indent=0))
+    if usados or velhos:
+        vigia.registrar(base, f"OneDrive: {usados + velhos} XML(s) apagados ({usados} de cargas emitidas, {velhos} sem uso há mais de {HORAS_ONEDRIVE} horas). Ficam na Lixeira do OneDrive.")
+    return usados + velhos
 
 
 def pastas_das_placas(base):
