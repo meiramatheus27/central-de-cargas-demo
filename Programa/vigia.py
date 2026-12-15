@@ -162,18 +162,42 @@ def interpretar_romaneio(numero, texto):
         raise ValueError("a janela ainda não mostrou todos os dados")
     notas = [int(n) for n in re.findall(r"\d+", partes.group(1))]
     chaves = list(dict.fromkeys(re.findall(r"(?<!\d)\d{44}(?!\d)", partes.group(2))))
-    if len(chaves) < max(1, len(set(notas))):
-        raise SemChaves(f"{len(chaves)} chaves para {len(set(notas))} notas" if chaves else "nenhuma chave na carga")
-    if sorted(set(notas)) != sorted({int(c[25:34]) for c in chaves}):
+    if not chaves:
+        raise SemChaves("nenhuma chave na carga")
+    faltam = sorted(set(notas) - {int(c[25:34]) for c in chaves})
+    if faltam and not do_outro_cnpj(faltam, chaves):
+        raise SemChaves(f"{len(chaves)} chaves para {len(set(notas))} notas")
+    if sorted(set(notas) - set(faltam)) != sorted({int(c[25:34]) for c in chaves}):
         raise ValueError(f"{len(set(notas))} notas e {len(chaves)} chaves não batem")
     ruins = [c for c in chaves if not digito_ok(c)]
     if ruins:
         raise ValueError(f"chave com dígito inválido: {ruins[0]}")
-    return {"valor": valor.group(1).replace(".", "").replace(",", "."), "chaves": chaves}
+    return {"valor": valor.group(1).replace(".", "").replace(",", "."), "chaves": chaves, "sem_chave": faltam}
 
 
-def interpretar_atendimentos(numero, texto, chaves):
-    """Texto da 'Lista de Atendimentos' com tudo aberto -> valor, peso e loja de cada nota. Erro se algo nao bater."""
+PERTO = 5000  # notas do mesmo emitente e serie saem em sequencia: numeros proximos
+
+
+def do_outro_cnpj(faltam, chaves):
+    """As notas sem chave sao do CNPJ que fica de fora do CT-e (o que tem menos notas)? Pedido do usuario em 15/12/2026: a 0000 tinha
+    3 notas sem chave (1877178 a 1877180) perto da 1876592, do outro CNPJ, e parava a carga. So quando nao ha duvida: cada uma perto de
+    nota de outro CNPJ e longe das do principal, e o principal continua com mais notas mesmo contando todas elas."""
+    grupos = {}
+    for c in chaves:
+        grupos.setdefault(c[6:20], []).append(int(c[25:34]))
+    if len(grupos) < 2:
+        return False
+    principal = max(grupos, key=lambda c: len(grupos[c]))
+    outros = [x for c, xs in grupos.items() if c != principal for x in xs]
+    if len(grupos[principal]) <= len(outros) + len(faltam):
+        return False
+    perto = lambda m, xs: any(abs(m - x) <= PERTO for x in xs)
+    return all(perto(m, outros) and not perto(m, grupos[principal]) for m in faltam)
+
+
+def interpretar_atendimentos(numero, texto, chaves, sem_chave=()):
+    """Texto da 'Lista de Atendimentos' com tudo aberto -> valor, peso e loja de cada nota. Erro se algo nao bater.
+    sem_chave: notas do outro CNPJ sem chave no Fast Delivery; vao em "sem_chave", fora das notas, mas contam nos totais e na rota."""
     if not re.search(rf"Lista de Atendimentos\s*-\s*Romaneio:\s*{re.escape(numero)}\b", texto):
         raise ValueError("a lista aberta não é desta carga")
     topo, *blocos = re.split(r"\n(?=\d+\nEntrega\n)", texto)
@@ -184,7 +208,7 @@ def interpretar_atendimentos(numero, texto, chaves):
         raise ValueError("a lista de atendimentos ainda não mostrou todas as notas")
     reais = lambda t: Decimal(t.replace(".", "").replace(",", "."))
     por_numero = {int(c[25:34]): c for c in chaves}
-    notas, cidades = [], set()
+    notas, cidades, fora, rota = [], set(), [], []
     for b in blocos:
         campos = [re.search(p, b) for p in (r"^\d+\nEntrega\n(\d+)\n", r"CLIENTE:\s*\n(\d+)\s*-\s*(.+)", r"\nPeso\n(\d+(?:\.\d+)?) KG\n",
                                             r"\nValor:\nR\$\s*([\d.]+,\d{2})\n", r"Cidade filial origem\n[A-Z]{2} - (.+)")]
@@ -192,6 +216,11 @@ def interpretar_atendimentos(numero, texto, chaves):
             raise ValueError("uma nota da lista está sem peso, valor, loja ou origem")
         num, cliente, peso, valor, cidade = campos
         cidades.add(cidade.group(1).strip().upper())
+        rota += [int(cliente.group(1))] if int(cliente.group(1)) not in rota else []
+        if int(num.group(1)) in sem_chave:
+            fora.append({"numero": str(int(num.group(1))), "valor": str(reais(valor.group(1))), "peso": peso.group(1),
+                         "loja": int(cliente.group(1)), "nome_loja": cliente.group(2).strip().upper()})
+            continue
         chave = por_numero.get(int(num.group(1)))
         if not chave:
             raise ValueError(f"a nota {num.group(1)} da lista não está em Dados do Romaneio")
@@ -199,13 +228,15 @@ def interpretar_atendimentos(numero, texto, chaves):
                       "loja": int(cliente.group(1)), "nome_loja": cliente.group(2).strip().upper()})
     if len(por_numero) != len(chaves) or sorted(n["chave"] for n in notas) != sorted(chaves):
         raise ValueError("as notas da lista não são as mesmas de Dados do Romaneio")
-    if sum(Decimal(n["valor"]) for n in notas) != reais(valor_total.group(1)):
+    if sorted(int(n["numero"]) for n in fora) != sorted(sem_chave):
+        raise ValueError("as notas sem chave não estão na lista de atendimentos")
+    if sum(Decimal(n["valor"]) for n in notas + fora) != reais(valor_total.group(1)):
         raise ValueError("a soma dos valores não bate com o total da lista")
-    if abs(sum(Decimal(n["peso"]) for n in notas) - Decimal(peso_total.group(1))) > Decimal("0.05"):
+    if abs(sum(Decimal(n["peso"]) for n in notas + fora) - Decimal(peso_total.group(1))) > Decimal("0.05"):
         raise ValueError("a soma dos pesos não bate com o total da lista")
     if len(cidades) != 1:
         raise ValueError("a carga tem mais de uma cidade de origem")
-    return {"origem": cidades.pop(), "notas": notas}
+    return {"origem": cidades.pop(), "notas": notas, **({"sem_chave": fora, "rota": rota} if fora else {})}
 
 
 def texto_da_carga(linha, dados):
@@ -214,6 +245,7 @@ def texto_da_carga(linha, dados):
         [f"placa={linha['placa']}", f"motorista={linha['motorista']}", f"data={a}-{m}-{d}", f"valor={dados['valor']}"]
         + ([f"criada={linha['criada']}"] if linha.get("criada") else [])
         + (["antiga=sim"] if linha.get("antiga") else [])
+        + ([f"sem_chave={','.join(map(str, dados['sem_chave']))}"] if dados.get("sem_chave") else [])
         + dados["chaves"]
     ) + "\n"
 
@@ -481,10 +513,22 @@ def ler_criacao(pagina, linha):
 
 def abrir_dados(pagina, linha):
     n = linha["numero"]
-    return abrir_janela(pagina, linha, "Dados do Romaneio", f"Dados do Romaneio - {n}", lambda j: interpretar_romaneio(n, j.inner_text()))
+
+    def ler(janela):
+        texto = janela.inner_text()
+        try:
+            return interpretar_romaneio(n, texto)
+        except SemChaves:  # guarda o que o site mostrou, para conferir depois (15/12/2026: a 0000 tinha 13 chaves para 16 notas)
+            try:
+                (PROGRAMA / "sem_chaves.txt").write_text(f"Carga {n}\n\n{texto}", encoding="utf-8")
+            except OSError:
+                pass
+            raise
+
+    return abrir_janela(pagina, linha, "Dados do Romaneio", f"Dados do Romaneio - {n}", ler)
 
 
-def abrir_atendimentos(pagina, linha, chaves):
+def abrir_atendimentos(pagina, linha, chaves, sem_chave=()):
     """Valor, peso e loja de cada nota. chaves=None: so o nome das lojas."""
     n = linha["numero"]
 
@@ -495,7 +539,7 @@ def abrir_atendimentos(pagina, linha, chaves):
                 break
             mais.first.click(timeout=8000)
         pagina.wait_for_timeout(500)
-        return nomes_das_lojas(n, janela.inner_text()) if chaves is None else interpretar_atendimentos(n, janela.inner_text(), chaves)
+        return nomes_das_lojas(n, janela.inner_text()) if chaves is None else interpretar_atendimentos(n, janela.inner_text(), chaves, sem_chave)
 
     return abrir_janela(pagina, linha, "Lista de atendimentos", f"Lista de Atendimentos - Romaneio: {n}", ler)
 
@@ -550,14 +594,17 @@ def completar_notas(pagina, base, linha):
     if linha["cancelada"] or arq.exists() or not txt.exists():
         return
     try:
-        dados = abrir_atendimentos(pagina, linha, re.findall(r"(?m)^\d{44}$", txt.read_text(encoding="utf-8-sig")))
+        texto = txt.read_text(encoding="utf-8-sig")
+        sem = re.search(r"(?m)^sem_chave=([\d,]+)$", texto)
+        dados = abrir_atendimentos(pagina, linha, re.findall(r"(?m)^\d{44}$", texto), [int(x) for x in sem[1].split(",")] if sem else ())
     except Exception as e:
         if n not in sem_notas:
             registrar(base, f"Carga {n}: não consegui ler valor e peso das notas ({str(e).splitlines()[0]}). Continuo tentando.")
             sem_notas.add(n)
         return
     gravar(arq, json.dumps(dados, ensure_ascii=False, indent=1))
-    registrar(base, f"Carga {n} ({linha['placa']}): li valor e peso de {len(dados['notas'])} notas.")
+    registrar(base, f"Carga {n} ({linha['placa']}): li valor e peso de {len(dados['notas'])} notas."
+                    + (f" {len(dados['sem_chave'])} nota(s) do outro CNPJ sem chave no Fast Delivery ficam de fora." if dados.get("sem_chave") else ""))
 
 
 def ler_canceladas(base):

@@ -171,7 +171,7 @@ def carregar(numero, base=BASE):
     if sorted(chaves) != sorted(n["chave"] for n in d["notas"]):
         raise Problema("as notas com valor e peso não são as mesmas da carga")
     soma = sum(Decimal(n["valor"]) for n in d["notas"])
-    if soma != valor:
+    if soma + sum(Decimal(n["valor"]) for n in d.get("sem_chave", [])) != valor:  # sem_chave: do outro CNPJ, ficam de fora (vigia.do_outro_cnpj)
         raise Problema(f"a soma das notas ({soma}) não bate com o total do Fast Delivery ({valor})")
     for n in d["notas"]:
         if int(n["chave"][25:34]) != int(n["numero"]) or Decimal(n["peso"]) <= 0:
@@ -184,14 +184,14 @@ def carregar(numero, base=BASE):
     pasta = base / r["Empresa"] / r["Placa"]
     textos = [p / "Textos" / f"{numero} - obs-cte.txt" for p in (base / "Programa", pasta)]  # o segundo e o lugar antigo
     obs = next((p for p in textos if p.exists()), textos[0]).read_text(encoding="utf-8-sig")
-    rota = list(dict.fromkeys(int(n["loja"]) for n in d["notas"]))  # o Fast Delivery lista na ordem das entregas
+    rota = d.get("rota") or list(dict.fromkeys(int(n["loja"]) for n in d["notas"]))  # o Fast Delivery lista na ordem das entregas
     d["notas"].sort(key=lambda n: -Decimal(n["valor"]))
     for n in d["notas"]:
         n.update(do_xml(pasta / f"Carga {numero}", n["chave"]))
     return {"numero": str(numero), "placa": r["Placa"], "empresa": r["Empresa"], "motorista": r["Motorista"],
             "frete": r["Frete"].replace(",", "."), "obs": [" ".join(obs.split())],  # tudo na primeira linha
             "rota": rota,
-            "notas": d["notas"], "valor": valor, "peso": sum(Decimal(n["peso"]) for n in d["notas"])}
+            "notas": d["notas"], "valor": soma, "sem_chave": d.get("sem_chave", []), "peso": sum(Decimal(n["peso"]) for n in d["notas"])}
 
 
 # ------------------------------------------------------------ formulario
@@ -763,7 +763,7 @@ def main():
             if d["empresa"] in emitir.CONTAS:
                 emitir_tudo(ctx, pagina, d, hoje, avisos)
                 codigo = 0
-                emitir.anotar(BASE, numero, fora=[n["numero"] for n in d["fora"]])
+                emitir.anotar(BASE, numero, fora=[n["numero"] for n in d["fora"] + d.get("sem_chave", [])])
                 if not emitir.ler(BASE, numero).get("aviso"):
                     ctx.close()  # deu tudo certo: nao ha o que olhar, a Central avisa
                     return 0
@@ -779,9 +779,10 @@ def main():
         finally:
             tempo.gravar(BASE, numero)
         avisos.emitindo = avisos.automatico = False
-        if d["fora"]:
-            print(f"\n*** FICARAM DE FORA {len(d['fora'])} notas de outro CNPJ: {', '.join(n['numero'] for n in d['fora'])}"
-                  f" (R$ {sum(Decimal(n['valor']) for n in d['fora'])}) ***")
+        fora = d["fora"] + d.get("sem_chave", [])
+        if fora:
+            print(f"\n*** FICARAM DE FORA {len(fora)} notas de outro CNPJ: {', '.join(n['numero'] for n in fora)}"
+                  f" (R$ {sum(Decimal(n['valor']) for n in fora)}) ***")
         if emitir.ler(BASE, numero).get("sefaz"):
             ctx.close()  # a Central tenta de novo sozinha: nao ha o que a pessoa olhar
         else:

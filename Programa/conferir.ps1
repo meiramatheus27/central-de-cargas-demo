@@ -202,9 +202,9 @@ foreach ($c in $cargas) {
     $soma = [decimal]0; $tem = 0; $faltam = @(); $transps = @{}; $canc = @(); $outraPlaca = @(); $lojas = @{}
     # valor, peso e loja por nota, lidos do Fast Delivery pelo vigia: valem para as notas sem XML
     # $ordem: a lista de la vem na ordem das entregas, e a OBS segue essa ordem
-    $dados = @{}; $ordem = @{}; $nomeFast = @{}; $origemFast = ''; $arqJson = Join-Path $pastaCargas "$($c.Numero).json"
+    $dados = @{}; $ordem = @{}; $nomeFast = @{}; $origemFast = ''; $semChave = @(); $arqJson = Join-Path $pastaCargas "$($c.Numero).json"
     if (Test-Path -LiteralPath $arqJson) {
-        try { $j = [IO.File]::ReadAllText($arqJson) | ConvertFrom-Json; $origemFast = ([string]$j.origem).ToUpper(); foreach ($x in $j.notas) { $dados[[string]$x.chave] = $x; if (-not $ordem.ContainsKey([int]$x.loja)) { $ordem[[int]$x.loja] = $ordem.Count }; if ($x.nome_loja) { $nomeFast[[int]$x.loja] = ([string]$x.nome_loja).Trim() } } }
+        try { $j = [IO.File]::ReadAllText($arqJson) | ConvertFrom-Json; $origemFast = ([string]$j.origem).ToUpper(); foreach ($x in @($j.notas) + @($j.sem_chave | Where-Object { $_ })) { if ($x.chave) { $dados[[string]$x.chave] = $x }; if (-not $ordem.ContainsKey([int]$x.loja)) { $ordem[[int]$x.loja] = $ordem.Count }; if ($x.nome_loja) { $nomeFast[[int]$x.loja] = ([string]$x.nome_loja).Trim() } }; $semChave = @($j.sem_chave | Where-Object { $_ }) }
         catch { $dados = @{}; $problemas += "$($c.Numero).json: não consegui ler" }
     }
     foreach ($k in $c.Chaves) {
@@ -233,7 +233,17 @@ foreach ($c in $cargas) {
         }
         $lojas[$kl].Qtd++
     }
+    # notas do outro CNPJ sem chave no Fast Delivery (vigia.do_outro_cnpj): contam na soma e nas lojas, como as outras que ficam de fora
+    foreach ($x in $semChave) {
+        $soma += [decimal]::Parse([string]$x.valor, $ci); $num = [int]$x.loja; $kl = "$num|$origemFast"
+        if (-not $lojas.ContainsKey($kl)) {
+            $nomeLoja = $nomesLoja[$num]; $cortado = -not $nomeLoja; if ($cortado) { $nomeLoja = [string]$x.nome_loja }
+            $lojas[$kl] = [pscustomobject]@{ Num = $num; Nome = $nomeLoja; Cortado = $cortado; Origem = ($origemFast -split ' ')[0]; Qtd = 0 }
+        }
+        $lojas[$kl].Qtd++
+    }
     $avisos = @()
+    if ($semChave) { $avisos += "$($semChave.Count) nota(s) do outro CNPJ sem chave no Fast Delivery: ficam de fora do CT-e" }
     if ($c.Criada) { $ate = [datetime]::ParseExact($c.Criada, 'yyyy-MM-dd HH:mm:ss', $ci).AddMinutes($minEspera); if ($ate -gt (Get-Date)) { $avisos += "NÃO EMITA ANTES DAS $($ate.ToString('HH:mm')): o cliente ainda pode cancelar e refazer" } }
     if ($faltam -and -not $semDados) { $avisos += "$($faltam.Count) nota(s) sem XML: a emissão não precisa deles" }
     foreach ($t in $transps.Keys) {
