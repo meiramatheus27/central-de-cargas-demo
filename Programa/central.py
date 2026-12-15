@@ -30,7 +30,6 @@ import complementar
 import computador
 import conversa
 import danfe
-import dia
 import emitir
 import frota
 import gw
@@ -188,7 +187,7 @@ class Central:
         self.resumo, self.linhas, self.tentadas = [], {}, set()
         self.conferindo, self.resultado, self.gw, self.todos, self.aviso = False, None, None, None, ""
         self.limpar_ja, self.j_contas, self.j_compl, self.j_auto, self.j_copia, self.j_danfe = False, None, None, None, None, None
-        self.j_saude, self.j_dia, self.ouvi, self.ouvido = None, None, 0, None  # ouvido: botoes do celular que chegaram e ainda nao foram vistos
+        self.j_saude, self.ouvi, self.ouvido = None, 0, None  # ouvido: botoes do celular que chegaram e ainda nao foram vistos
         self.desfazer = vigia.ler_json(arquivo_desfazer(base), {})
         # SEFAZ no portal nacional: estado, desde, visto, svc (contingencia) e falhou (hora em que o site nao abriu)
         self.portal = vigia.ler_json(base / "Programa" / "sefaz.json", {})
@@ -306,7 +305,7 @@ class Central:
                                           ("compl", "\uE710", "CT-e complementar", self.complementar), ("auto", "\uE945", "Emissão automática", self.automatica),
                                           ("zap", "\uE724", "WhatsApp", self.whats_auto), ("avisos", "\uEA8F", "Avisos", self.abrir_avisos), ("copia", "\uE74E", "Cópia de segurança", self.abrir_copia), (None,) * 4,
                                           ("frota", "\uE77B", "Caminhões e motoristas", lambda: self.ir("frota")),
-                                          ("resumo", "\uE8A5", "Resumo das notas", self.abrir_resumo), ("relatorio", "\uE9D2", "Relatórios", lambda: self.ir("relatorio")), ("dia", "\uE787", "Resumo do dia", self.abrir_dia),
+                                          ("resumo", "\uE8A5", "Resumo das notas", self.abrir_resumo), ("relatorio", "\uE9D2", "Relatórios", lambda: self.ir("relatorio")),
                                           ("saude", "\uE95E", "Saúde da Central", self.abrir_saude), ("contas", "\uE72E", "Contas", self.contas)):
             if not nome:
                 ctk.CTkFrame(lado, height=1, fg_color=v.LATERAL_ITEM).pack(fill="x", padx=18, pady=12)
@@ -449,17 +448,6 @@ class Central:
             avisos.guardar(self.base, resumo_em=dia)
             avisos.celular(self.base, self.resumo_do_dia(agora))
 
-    def resumo_no_pc(self, agora=None):
-        """Na hora do resumo diario, um aviso no Windows com os valores do dia (no celular vai so a quantidade). Uma vez por dia."""
-        cfg, agora = avisos.ler(self.base), agora or datetime.now()
-        hora = cfg.get("resumo", avisos.RESUMO)
-        if not hora:
-            return
-        marcado = datetime.combine(agora.date(), datetime.strptime(hora, "%H:%M").time())
-        if marcado <= agora < marcado + timedelta(hours=2) and cfg.get("resumo_pc_em", "") < agora.date().isoformat():
-            avisos.guardar(self.base, resumo_pc_em=agora.date().isoformat())
-            vigia.avisar("Resumo do dia", dia.frase(self.base, agora.date()) + " Detalhes em Resumo do dia.")
-
     def ouvir_celular(self):
         """Botao Pausar emissoes dos avisos do celular: olha a cada minuto, sem travar a tela."""
         if self.ouvido is not None:
@@ -529,13 +517,6 @@ class Central:
             return
         self.j_saude = v.janela(self.raiz, "Saúde da Central")
         saude.Janela(self.j_saude, self.base, self.saude_central)
-
-    def abrir_dia(self):
-        if self.j_dia is not None and self.j_dia.winfo_exists():
-            self.j_dia.lift()
-            return
-        self.j_dia = v.janela(self.raiz, "Resumo do dia")
-        dia.Janela(self.j_dia, self.base)
 
     def chamar_no_celular(self):
         """Avisa uma vez cada coisa que continua parada por 2 minutos."""
@@ -781,7 +762,6 @@ class Central:
         self.chamar_no_celular()
         self.dar_sinal()
         self.mandar_resumo()
-        self.resumo_no_pc()
         self.ouvir_celular()
         self.cuidar()
 
