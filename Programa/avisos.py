@@ -84,9 +84,13 @@ def motivo(texto):
     return next((frase for procura, frase in FRASES if procura.search(texto)), "emissão interrompida. Veja o motivo na Central")
 
 
+# Botao dos avisos urgentes: abre o Area de Trabalho Remota do Chrome no celular, para resolver no notebook (ex.: baixar o XML no Meu Danfe)
+ACESSO = "https://remotedesktop.google.com/access"
+
+
 def mandar(canal, texto, urgente=False):
     """urgente: o ntfy toca mais forte e mostra o sinal de atencao. So para o que depende da pessoa."""
-    cabecalho = {"Title": "Central de Cargas", "User-Agent": "Mozilla/5.0", **({"Priority": "high", "Tags": "warning"} if urgente else {})}
+    cabecalho = {"Title": "Central de Cargas", "User-Agent": "Mozilla/5.0", **({"Priority": "high", "Tags": "warning", "Actions": f"view, Abrir notebook, {ACESSO}"} if urgente else {})}
     pedido = urllib.request.Request(f"{SERVIDOR}/{canal}", data=texto.encode("utf-8"), headers=cabecalho)
     urllib.request.urlopen(pedido, timeout=20).read()
 
