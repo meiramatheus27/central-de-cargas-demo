@@ -488,14 +488,14 @@ class Central:
         else:
             r.append(("Monitoramento", "Ativo", "verde"))
         estado = self.estado_sefaz()
-        nome, tom = {"fora": ("Indisponível", "vermelho"), "instavel": ("Instável", "amarelo")}.get(estado, ("Disponível", "verde") if estado else ("Sem consulta recente", "cinza"))
-        r.append(("SEFAZ", nome + (f"  •  Consulta às {self.portal['visto'][11:16]}" if self.portal.get("visto") else ""), tom))
+        nome, tom = {"fora": ("Indisponível", "vermelho"), "instavel": ("Instável", "amarelo")}.get(estado, ("Disponível", "verde") if estado else ("Sem consulta", "cinza"))
+        r.append(("SEFAZ", nome, tom))
         if pausada(self.base):
-            r.append(("Emissões", f"Pausadas desde {pausada(self.base)[11:16]}", "amarelo"))
+            r.append(("Emissão automática", "Pausada", "amarelo"))
         else:
-            r.append(("Emissões", "Automáticas ativadas" if limite_xml(self.base) is not None else "Automáticas desativadas", "verde" if limite_xml(self.base) is not None else "cinza"))
+            r.append(("Emissão automática", "Ativada" if limite_xml(self.base) is not None else "Desativada", "verde" if limite_xml(self.base) is not None else "cinza"))
         r.append(("Emissão em andamento", "Nenhuma" if self.gw is None else "CT-e complementar" if self.gw[0] == COMPLEMENTAR else f"Carga {self.gw[0]}", "cinza" if self.gw is None else "verde"))
-        r.append(("Modo de espera", "Bloqueado (fechar a tampa ainda suspende)" if ACORDADO["sim"] else "Não foi possível bloquear", "verde" if ACORDADO["sim"] else "amarelo"))
+        r.append(("Modo de espera", "Bloqueado" if ACORDADO["sim"] else "Desbloqueado", "verde" if ACORDADO["sim"] else "amarelo"))
         return r
 
     def abrir_saude(self):

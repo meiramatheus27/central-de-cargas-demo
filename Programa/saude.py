@@ -51,9 +51,9 @@ def itens(base, agora=None):
         if conta in lidas:
             t, q = lidas[conta]
             velha = agora - t > timedelta(minutes=LEITURA_VELHA)
-            saida.append((f"Fast Delivery: {conta}", f"Última leitura: {hora_ou_dia(t, agora)}  •  {q} carga{'s' * (q != 1)} na lista", "amarelo" if velha else "verde"))
+            saida.append((f"Fast Delivery: {conta}", f"Lida às {hora_ou_dia(t, agora)}  •  {q} carga{'s' * (q != 1)}", "amarelo" if velha else "verde"))
         else:
-            saida.append((f"Fast Delivery: {conta}", "Nenhuma leitura registrada", "cinza"))
+            saida.append((f"Fast Delivery: {conta}", "Sem leitura", "cinza"))
 
     cfg = avisos.ler(base)
     saida.append(("Notificações no celular", "Ativadas" if cfg.get("celular") and cfg.get("canal") else "Desativadas", "verde" if cfg.get("celular") else "amarelo"))
@@ -62,10 +62,10 @@ def itens(base, agora=None):
     for empresa in CONTAS:
         d = cfg.get("certificados", {}).get(empresa)
         if not d:
-            saida.append((f"Certificado digital: {empresa}", "Vencimento não informado (Configurações > Avisos)", "cinza"))
+            saida.append((f"Certificado digital: {empresa}", "Não informado", "cinza"))
             continue
         dias = (date.fromisoformat(d) - agora.date()).days
-        texto = f"Vence em {date.fromisoformat(d):%d/%m/%Y}" + (f" ({dias} dia{'s' * (dias != 1)})" if dias >= 0 else " (VENCIDO)")
+        texto = f"Vence em {dias} dia{'s' * (dias != 1)}" if dias > 0 else "Vence hoje" if dias == 0 else "Vencido"
         saida.append((f"Certificado digital: {empresa}", texto, "vermelho" if dias <= 7 else "amarelo" if dias <= avisos.ANTES else "verde"))
 
     abertos = vigia.ler_json(prog / "mdfe_abertos.json", {})
@@ -74,29 +74,28 @@ def itens(base, agora=None):
         if not x:
             continue
         velhos = [m for m in x["abertos"] if (agora.date() - date.fromisoformat(m["data"])).days >= avisos.ABERTO]
-        texto = f"{len(x['abertos'])} em aberto" + (f", {len(velhos)} há {avisos.ABERTO} dias ou mais" if velhos else "") + f"  •  Consulta de {x['visto'][8:10]}/{x['visto'][5:7]}"
+        texto = f"{len(x['abertos'])} em aberto" + (f"  •  {len(velhos)} há {avisos.ABERTO} dias ou mais" if velhos else "")
         saida.append((f"MDF-e em aberto: {empresa}", texto, "amarelo" if velhos else "verde"))
 
     local = base / "Copias de seguranca" / f"Dados {agora:%Y-%m-%d}.zip"
     copia = vigia.ler_json(prog / "copia.json", {})
-    externa = f"  •  Externa: {hora_ou_dia(datetime.fromisoformat(copia['em']), agora)}" if copia.get("pasta") and copia.get("em") else "  •  Externa desativada"
     atrasada = copia.get("pasta") and copia.get("em") and agora - datetime.fromisoformat(copia["em"]) > timedelta(days=1)
-    saida.append(("Cópia de segurança", ("Diária: feita hoje" if local.exists() else "Diária: ainda não feita hoje") + externa, "amarelo" if atrasada else "verde"))
+    saida.append(("Cópia de segurança", "Atrasada" if atrasada or not local.exists() else "Em dia", "amarelo" if atrasada or not local.exists() else "verde"))
 
     tabela = prog / "tabela_frete.xlsx"
     if tabela.exists():
-        saida.append(("Tabela de frete", f"Cópia local, versão de {hora_ou_dia(datetime.fromtimestamp(tabela.stat().st_mtime), agora)}", "verde"))
+        saida.append(("Tabela de frete", f"Versão de {datetime.fromtimestamp(tabela.stat().st_mtime):%d/%m}", "verde"))
     else:
-        saida.append(("Tabela de frete", "Sem cópia local: leitura direta do OneDrive", "amarelo"))
+        saida.append(("Tabela de frete", "Sem cópia local", "amarelo"))
 
     try:
         xmls = sum(1 for _ in limpeza.XMLS.rglob("*.xml"))
-        saida.append(("XMLs no OneDrive", f"{xmls} arquivo{'s' * (xmls != 1)}  •  Saem 24 h depois de chegar", "verde"))
+        saida.append(("XMLs no OneDrive", f"{xmls} arquivo{'s' * (xmls != 1)}", "verde"))
     except OSError:
         saida.append(("XMLs no OneDrive", "Pasta não encontrada", "vermelho"))
 
     soltos = sum(1 for _ in (prog / "Sem carga").glob("*/*/*.xml"))  # antes no Resumo das notas, que saiu do menu em 15/12/2026
-    saida.append(("XMLs sem carga", f"{soltos} nota{'s' * (soltos != 1)} sem carga no Fast Delivery  •  Saem em 24 h" if soltos else "Nenhum", "cinza" if soltos else "verde"))
+    saida.append(("XMLs sem carga", f"{soltos} arquivo{'s' * (soltos != 1)}" if soltos else "Nenhum", "cinza" if soltos else "verde"))
 
     livre = shutil.disk_usage(base).free / 1024 ** 3
     saida.append(("Espaço livre no disco", f"{livre:.0f} GB".replace(".", ","), "amarelo" if livre < DISCO_POUCO else "verde"))
