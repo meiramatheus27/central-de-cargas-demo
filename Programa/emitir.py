@@ -804,6 +804,8 @@ def depois_do_cte(ctx, pagina, d, c, base, avisos):
     antes = ler(base, numero)
     if antes.get("etapa") == "cte":
         antes = anotar(base, numero, etapa="mdfe", pedido=False, cte=str(int(c["numero"])), cte_em=daqui_a(0))
+    elif not antes.get("cte"):  # CT-e ja autorizado achado no GW (15/12/2026: a 0000 reaproveitou o 3026 da 0000 cancelada, sem anotar, e o WhatsApp nao achou o PDF)
+        antes = anotar(base, numero, cte=str(int(c["numero"])), cte_em=antes.get("cte_em") or daqui_a(0))
     print(f"CT-e {int(c['numero'])} AUTORIZADO.", flush=True)
     sem_pdf = ""
     try:
