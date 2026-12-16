@@ -774,6 +774,12 @@ def tabela_local(base, espera=20):
 def conferir(base):
     tabela_local(base)
     try:
+        import emitir
+        import seca
+        seca.atribuir(base, lambda n: bool(emitir.ler(base, n).get("cte")))  # placa marcada para carga seca (16/12/2026)
+    except Exception as e:
+        registrar(base, f"Não consegui marcar as cargas secas ({str(e).splitlines()[0]}).")
+    try:
         import limpeza
         limpeza.limpar(base)
     except Exception as e:  # limpar e secundario: nao pode impedir a conferencia

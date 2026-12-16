@@ -38,6 +38,7 @@ import historico
 import pacote
 import relatorio
 import saude
+import seca
 import vigia
 import visual as v
 import whatsapp
@@ -213,6 +214,7 @@ class Central:
         self.zap, self.ensaio, self.j_avisos, self.j_zap, self.alertei, self.copiei = None, None, None, None, 0, None
         self.correio, self.correio_em, self.correio_erro, self.cancelando, self.correio_dia, self.correio_modo = None, 0, "", None, "", ""
         self.encerrar_em = 0
+        self.de_novo = False  # pediram outra conferencia enquanto uma rodava (ex.: carga seca marcada)
         self.vigia_desde, self.passo = None, time.time()  # desde quando a Central ve o vigia aberto; ultima volta (para notar o modo de espera)
         self.versao_em, self.versao_nova = time.time(), None  # atualizacao automatica: quando conferiu o pacote, e o que achou
         self.de_verdade = Path(base).resolve() == PROGRAMA.parent.resolve()  # correio/cancelar/encerrar usam a pasta deles: so a Central de verdade chama (os testes usam outra base)
@@ -333,7 +335,7 @@ class Central:
         self.recado.pack(side="bottom", fill="x", pady=(8, 0))
         self.lista = ctk.CTkScrollableFrame(meio, fg_color="transparent", corner_radius=0, scrollbar_button_color=v.BORDA, scrollbar_button_hover_color=v.SUAVE)
         self.lista.pack(fill="both", expand=True, pady=(8, 0))
-        self.frota = frota.Tela(meio, r, self.base, self.frota_mudou)
+        self.frota = frota.Tela(meio, r, self.base, self.frota_mudou, self.placa_seca)
         self.relatorio = relatorio.Tela(meio, self.base)
         self.vazio = v.texto(self.lista, "", 14, cor=v.SUAVE, anchor="center", justify="center", wraplength=560)
         r.protocol("WM_DELETE_WINDOW", self.fechar)
@@ -396,6 +398,15 @@ class Central:
             else:
                 self.busca.pack(fill="x", pady=(12, 0))
             self.lista.pack(fill="both", expand=True, pady=(8, 0))
+        self.atualizar()
+
+    def placa_seca(self, placa, sim):
+        self.aviso = f"{placa}: a próxima carga usará o frete de carga seca." if sim else f"{placa}: carga seca cancelada."
+        if not sim:  # a carga que ja pegou a marca e ainda nao tem CT-e volta a ser fria
+            for c in self.resumo:
+                if c.get("Placa") == placa and c.get("Seca") and not emissao(self.base, c["Carga"]).get("cte"):
+                    seca.marcar_carga(self.base, c["Carga"], False)
+        self.conferir()
         self.atualizar()
 
     def frota_mudou(self):
@@ -740,6 +751,7 @@ class Central:
     def conferir(self):
         """Roda o Conferir XMLs sem travar a janela."""
         if self.conferindo:
+            self.de_novo = True
             return
         self.conferindo, self.resultado = True, None
 
@@ -764,6 +776,9 @@ class Central:
             self.conferindo = False
             if self.resultado or self.aviso.startswith(("XML recebido", "Não foi possível conferir")):
                 self.aviso = self.resultado or "XML vinculado à carga."
+            if self.de_novo:
+                self.de_novo = False
+                self.conferir()
         janela_aberta = self.todos is not None and self.todos.winfo_exists()
         if not self.conferindo and not janela_aberta:
             faltam = {k for c in self.resumo for k in (c.get("Faltam") or [])}
@@ -909,6 +924,20 @@ class Central:
             vigia.gravar(arquivo_desfazer(self.base), json.dumps(self.desfazer, ensure_ascii=False, indent=1))
             self.aviso = f"Carga {n}: cancelamento confirmado."
             self.atualizar()
+
+    def trocar_seca(self):
+        """Carga seca <-> fria, so antes do CT-e. Confere de novo na hora: a emissao automatica espera a conferencia."""
+        n = self.escolhida()
+        c = self.linhas[n][0]
+        if self.gw is not None and self.gw[0] == n or emissao(self.base, n).get("cte"):
+            return
+        agora_seca = not c.get("Seca")
+        seca.marcar_carga(self.base, n, agora_seca)
+        if not agora_seca:
+            seca.marcar_placa(self.base, c["Placa"], False)  # a pessoa disse fria: a marca da placa nao vale mais
+        self.aviso = f"Carga {n}: carga {'seca' if agora_seca else 'fria'}. Recalculando o frete..."
+        self.conferir()
+        self.atualizar()
 
     def primeiro(self):
         n = self.escolhida()
@@ -1420,7 +1449,7 @@ class Central:
             rotulo, tom = "Cancelada no Fast Delivery", "vermelho"
         frete = "a verificar" if c["Frete"] == "VERIFICAR" else "R$ " + f"{Decimal(c['Frete'].replace(',', '.')):,.2f}".translate(str.maketrans(",.", ".,"))
         notas = "" if codigo == "feita" else f"{c['Total']} notas   •   "
-        dados = (c["Placa"], c["Motorista"], f"Carga {n}   •   {notas}Frete {frete}   •   {c['Empresa']}")
+        dados = (c["Placa"], c["Motorista"], f"Carga {n}   •   {notas}Frete {frete}{' (carga seca)' if c.get('Seca') else ''}   •   {c['Empresa']}")
         if codigo == "semxml":
             dados = (*dados[:2], f"Carga {n}   •   {c['Empresa']}")
             return rotulo, tom, dados, *((("O Fast Delivery não mostra as chaves das notas desta carga. Assim que elas aparecerem, a carga será atualizada automaticamente.", pedido_de_xml(c)), ("pedir",)) if n == self.sel else (None, None))
@@ -1475,6 +1504,8 @@ class Central:
             b.append("emitir")
         if n in fila and len(fila) > 1 and not self.furou(n) and not emitindo:
             b.append("primeiro")
+        if codigo != "feita" and not emitindo and not e.get("cte") and seca.de_frio(frota.ler(self.base).get(c["Placa"], {}).get("veiculo")):
+            b.append("fria" if c.get("Seca") else "seca")  # caminhao de frio com carga seca: frete da tabela seca (16/12/2026)
         if falta and codigo != "feita":
             b += ["baixar", "pedir"]
         if faltam and codigo == "baixar":  # com o XML da maior nota os outros nao fazem falta
@@ -1518,7 +1549,7 @@ class Central:
         baixo.pack(fill="x", padx=14, pady=(4, 2))
         rotulos = {"continuar": ("Continuar emissão", self.preencher), "emitir": ("Emitir CT-e e MDF-e", self.preencher), "mesmo": ("Emitir mesmo assim", self.preencher), "baixar": ("Baixar XML", self.baixar),
                    "todos": ("Baixar todos os XMLs", self.baixar_todos), "pasta": ("Abrir PDFs", lambda: os.startfile(self.pasta_placa())),
-                   "whats": ("Enviar ao WhatsApp", self.whats), "chegou": ("Confirmar envio", self.chegou), "primeiro": ("Priorizar", self.primeiro), "pedir": ("Solicitar XMLs", self.pedir_xmls), "resolvida": ("Confirmar cancelamento", self.resolver),
+                   "whats": ("Enviar ao WhatsApp", self.whats), "chegou": ("Confirmar envio", self.chegou), "primeiro": ("Priorizar", self.primeiro), "seca": ("Carga seca", self.trocar_seca), "fria": ("Carga fria", self.trocar_seca), "pedir": ("Solicitar XMLs", self.pedir_xmls), "resolvida": ("Confirmar cancelamento", self.resolver),
                    "feita": ("Marcar como emitida", self.marcar), "desfazer": ("Marcar como não emitida", self.marcar)}
         for i, nome in enumerate(botoes):
             t, acao = rotulos[nome]

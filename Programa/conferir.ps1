@@ -93,6 +93,14 @@ if (Test-Path -LiteralPath $arqCfg) { try { $v = ([IO.File]::ReadAllText($arqCfg
 # cargas canceladas no Fast Delivery (o vigia anota): saem do resumo, mas os XMLs delas servem para a carga substituta
 $canceladasFast = @{}; $arqCanc = Join-Path $Base 'Programa\canceladas.txt'
 if (Test-Path -LiteralPath $arqCanc) { foreach ($x in Get-Content -LiteralPath $arqCanc) { if ($x -match '^\d+') { $canceladasFast[$matches[0]] = $true } } }
+# Cargas secas marcadas na Central (seca.py): frete da tabela seca
+$secas = @{}; $arqSecas = Join-Path $Base 'Programa\secas.json'
+if (Test-Path -LiteralPath $arqSecas) {
+    try {
+        $js = [IO.File]::ReadAllText($arqSecas, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        if ($js.cargas) { foreach ($pr in $js.cargas.PSObject.Properties) { if ($pr.Value -eq 'seca') { $secas[$pr.Name] = $true } } }
+    } catch { }
+}
 if (Test-Path -LiteralPath $pastaCargas) {
     foreach ($f in Get-ChildItem -LiteralPath $pastaCargas -Filter *.txt | Sort-Object Name) {
         $linhas = @(Get-Content -LiteralPath $f.FullName)
@@ -258,6 +266,8 @@ foreach ($c in $cargas) {
     # --- Frete: vale a loja mais cara da carga
     $veic = ''; if ($placas.ContainsKey($c.Placa)) { $veic = ([string]$placas[$c.Placa].veiculo).Trim().ToUpper() }
     $confirmar = $veic.EndsWith('?'); $veic = $veic.TrimEnd('?')
+    $ehSeca = $secas.ContainsKey($c.Numero) -and $veic.EndsWith('_FRIO')  # carga seca num caminhao de frio: tabela seca (seca.py, 16/12/2026)
+    if ($ehSeca) { $veic = $veic -replace '_FRIO$', '' }
     $frete = [decimal]0; $freteOk = ($lojas.Count -gt 0); $partes = @()
     if ($erroTabela) { $freteOk = $false; $avisos += $erroTabela }
     elseif (-not $placas.ContainsKey($c.Placa)) { $freteOk = $false; $avisos += 'Placa fora da frota: confira a carga com o Fast Delivery' }  # 15/12/2026: a 0000 (placa desconhecida) caiu na conta da Empresa B
@@ -292,7 +302,7 @@ foreach ($c in $cargas) {
         $textos = Join-Path $Base 'Programa\Textos'; New-Item -ItemType Directory -Force -Path $textos | Out-Null
         [IO.File]::WriteAllText((Join-Path $textos "$($c.Numero) - obs-cte.txt"), $obs, (New-Object Text.UTF8Encoding($true)))
     }
-    $resumo += [pscustomobject]@{ Motorista = $motorista; Cavalo = $cavalo; Anotacao = $anotacao; Frete = $textoFrete; Carga = $c.Numero; Placa = $c.Placa; Empresa = $empresa; Data = $c.Data; Total = $c.Chaves.Count; Tem = $tem; Faltam = @($faltam | Sort-Object); Soma = $soma; Avisos = $avisos }
+    $resumo += [pscustomobject]@{ Motorista = $motorista; Cavalo = $cavalo; Anotacao = $anotacao; Frete = $textoFrete; Seca = $ehSeca; Carga = $c.Numero; Placa = $c.Placa; Empresa = $empresa; Data = $c.Data; Total = $c.Chaves.Count; Tem = $tem; Faltam = @($faltam | Sort-Object); Soma = $soma; Avisos = $avisos }
 }
 $soltas = @($notas.Values | Where-Object { -not $cargaDaChave.ContainsKey($_.Chave) -and -not $limpas.ContainsKey($_.Chave) })
 $totalFaltam = 0; foreach ($r in $resumo) { $totalFaltam += $r.Faltam.Count }
@@ -301,7 +311,7 @@ $totalFaltam = 0; foreach ($r in $resumo) { $totalFaltam += $r.Faltam.Count }
 $pastaProg = Join-Path $Base 'Programa'
 # nome e Km Total de cada loja: o rota.py usa para criar a rota que faltar no GW
 if ($tabela -and $lojasKm.Count -and (Test-Path -LiteralPath $pastaProg)) { [IO.File]::WriteAllText((Join-Path $pastaProg 'lojas_km.json'), (ConvertTo-Json $lojasKm), (New-Object Text.UTF8Encoding($false))) }
-if (Test-Path -LiteralPath $pastaProg) { [IO.File]::WriteAllText((Join-Path $pastaProg 'resumo.json'), (ConvertTo-Json -InputObject @($resumo | Select-Object Carga, Placa, Empresa, Motorista, Total, Tem, Faltam, Frete, Avisos) -Depth 4), (New-Object Text.UTF8Encoding($false))) }
+if (Test-Path -LiteralPath $pastaProg) { [IO.File]::WriteAllText((Join-Path $pastaProg 'resumo.json'), (ConvertTo-Json -InputObject @($resumo | Select-Object Carga, Placa, Empresa, Motorista, Total, Tem, Faltam, Frete, Seca, Avisos) -Depth 4), (New-Object Text.UTF8Encoding($false))) }
 
 # --- Resumo na tela
 Write-Host ''

@@ -11,6 +11,7 @@ from tkinter import messagebox
 import customtkinter as ctk
 
 import emitir
+import seca
 import vigia
 import visual as v
 
@@ -86,9 +87,10 @@ def validar(novo, antigo, frota):
 class Tela:
     """A pagina da Central: um cartao por carreta."""
 
-    def __init__(self, pai, raiz, base, ao_mudar=lambda: None):
+    def __init__(self, pai, raiz, base, ao_mudar=lambda: None, ao_secar=None):
         self.raiz, self.base, self.ao_mudar = raiz, base, ao_mudar
-        self.form, self.editar_b = None, {}
+        self.ao_secar = ao_secar or (lambda placa, sim: ao_mudar())
+        self.form, self.editar_b, self.seca_b = None, {}, {}
         self.quadro = ctk.CTkFrame(pai, fg_color="transparent")
         topo = ctk.CTkFrame(self.quadro, fg_color="transparent")
         topo.pack(fill="x", pady=(0, 10))
@@ -99,7 +101,8 @@ class Tela:
         self.lista.pack(fill="both", expand=True)
 
     def mostrar(self):
-        self.frota, self.editar_b = ler(self.base), {}
+        self.frota, self.editar_b, self.seca_b = ler(self.base), {}, {}
+        marcadas = seca.ler(self.base)["placas"]
         for w in self.lista.winfo_children():
             w.destroy()
         empresas, ultima = ["", "Empresa A", "Empresa B"], None  # cada empresa no seu grupo, a Empresa B no fim (pedido do usuario em 11/12/2026)
@@ -116,11 +119,22 @@ class Tela:
                 (v.placa(f, placa) if placa else v.texto(f, "sem cavalo", 13, cor=v.SUAVE, width=104, height=44)).pack()
             self.editar_b[p] = v.botao(q, "Editar", lambda p=p: self.editar(p))
             self.editar_b[p].pack(side="right", padx=16)
+            if seca.de_frio(c["veiculo"]):  # carga seca de vez em quando (16/12/2026): a proxima carga desta placa usa a tabela seca
+                self.seca_b[p] = v.botao(q, "Cancelar carga seca" if p in marcadas else "Próxima carga seca", lambda p=p: self.secar(p))
+                self.seca_b[p].pack(side="right", padx=(0, 8))
             v.etiqueta(q, c["empresa"] or "sem empresa", "cinza" if c["empresa"] else "vermelho").pack(side="right")
+            if p in marcadas:
+                v.etiqueta(q, "Próxima carga seca", "amarelo").pack(side="right", padx=(0, 8))
             nomes = ctk.CTkFrame(q, fg_color="transparent")
             nomes.pack(side="left", fill="x", expand=True, padx=18)
             v.texto(nomes, c["motorista"] or "Sem motorista", 15, True).pack(fill="x")
             v.texto(nomes, c["veiculo"].replace("_", " ").capitalize() or "Tipo de veículo não informado", 12, cor=v.SUAVE).pack(fill="x", pady=(2, 0))
+
+    def secar(self, placa):
+        sim = not seca.placa_marcada(self.base, placa)
+        seca.marcar_placa(self.base, placa, sim)
+        self.mostrar()
+        self.ao_secar(placa, sim)
 
     def editar(self, placa):
         if self.form is not None and self.form.winfo_exists():
