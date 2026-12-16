@@ -7,6 +7,7 @@ A pessoa entra na conta uma vez em cada perfil (a Central nunca ve a senha).
     correio.py entrar     abre o Outlook no Chrome da Central; a pessoa entra nas duas contas e fecha a janela (ate 30 minutos)
     correio.py ensaio <empresa> <assunto> <pdf>   monta o e-mail, fotografa e descarta, SEM enviar
     correio.py enviar <empresa> <assunto> <pdf>   envia e confere em Itens Enviados
+    correio.py conferir      uma vez por dia: o Outlook abre conectado e as duas contas estao la (nao troca de conta)
     correio.py cancelados     CT-es de cargas canceladas depois de emitidas: se ja cancelados no GW, baixa o PDF e manda o e-mail (um por CT-e)
 A ultima linha escrita e um JSON com o resultado.
 """
@@ -51,6 +52,32 @@ def conectado(pagina):
         if pagina.is_closed():
             raise
         return False  # a pagina estava trocando (login, redirecionamento)
+
+
+def arquivo_estado(base):
+    return base / "Programa" / "correio_estado.json"  # {"em", "conectado", "erro"}: a Saude da Central mostra
+
+
+def guardar_estado(base, conectado, erro=""):
+    import vigia
+    from datetime import datetime
+    vigia.gravar(arquivo_estado(base), json.dumps({"em": datetime.now().isoformat(timespec="seconds"), "conectado": conectado, "erro": erro}, ensure_ascii=False))
+
+
+def conferir(pagina):
+    """Uma vez por dia: o Outlook abre conectado e as duas contas estao no Gestor de contas. Nao troca de conta nem abre e-mail."""
+    pagina.goto(SITE, wait_until="domcontentloaded")
+    ate(pagina, lambda: conectado(pagina), 90, "o Outlook não abriu conectado: entre de novo nas contas")
+    ate(pagina, lambda: conta_aberta(pagina), 60, "o Outlook não mostrou a conta aberta")
+    atual = conta_aberta(pagina)
+    botao = next(x for x in CONTAS.values() if x[0] == atual)
+    pagina.locator(f"button[aria-label='{botao[0]}'], button[aria-label='{botao[1] or botao[0]}']").first.click()
+    for email, _ in CONTAS.values():
+        if email != atual:
+            alvo = pagina.locator(f"a[id^='mectrl_rememberedAccount_'][id$='_switch'][aria-label*='{email}']")
+            ate(pagina, lambda: alvo.count(), 20, f"a conta {email} não está entrada no Chrome da Central")
+    pagina.keyboard.press("Escape")
+    return {"ok": True}
 
 
 def entrar(pagina, segundos=1800):
@@ -242,9 +269,12 @@ def cancelados(p, base):
             anotar_enviado(base, empresa, cte)
             enviados.append(cte)
     except Exception as e:
-        return {"ok": False, "enviados": enviados, "erro": str(e) if isinstance(e, Parou) else "o Outlook não respondeu"}
+        erro = str(e) if isinstance(e, Parou) else "o Outlook não respondeu"
+        guardar_estado(base, False, erro)
+        return {"ok": False, "enviados": enviados, "erro": erro}
     finally:
         ctx.close()
+    guardar_estado(base, True)
     return {"ok": True, "enviados": enviados}
 
 
@@ -268,6 +298,8 @@ def main(modo, empresa=None, assunto=None, anexo=None):
                     r = entrar(pagina)
                 elif modo in ("ensaio", "enviar"):
                     r = enviar(pagina, empresa, assunto, anexo, modo == "enviar")
+                elif modo == "conferir":
+                    r = conferir(pagina)
                 elif modo == "olhar":  # so para mapear a tela: endereco e nomes dos botoes, sem conteudo dos e-mails
                     pagina.goto(SITE, wait_until="domcontentloaded")
                     pagina.wait_for_timeout(20000)
@@ -280,6 +312,8 @@ def main(modo, empresa=None, assunto=None, anexo=None):
                     pass
     except Exception as e:
         r = r or {"ok": False, "erro": str(e) if isinstance(e, Parou) else "o navegador foi fechado ou o Outlook não respondeu"}
+    if modo in ("entrar", "conferir", "enviar"):
+        guardar_estado(BASE, bool(r.get("ok")), r.get("erro", ""))
     print(json.dumps(r, ensure_ascii=False), flush=True)
     return 0 if r.get("ok") else 1
 

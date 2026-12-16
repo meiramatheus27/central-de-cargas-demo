@@ -47,6 +47,7 @@ FRASES = [(re.compile(a, re.I | re.S), b) for a, b in (
     (r"MOTORISTA:", "motorista não informado no CT-e. Resolva na janela do GW"),
     (r"pediu login|entre no gw", "login necessário no GW"),
     # erros
+    (r"foi emitido para a carga", "CT-e com as mesmas notas emitido para carga cancelada. Aguarde o cancelamento no GW"),
     (r"CANCELADA", "cancelada no Fast Delivery. Use a nova carga"),
     (r"já existe CT-e no GW", "já existe CT-e no GW com as mesmas notas. Verifique antes de emitir"),
     (r"mais de 50 MDF-es|manifestos com o CT-e", "há manifestos a verificar no GW"),

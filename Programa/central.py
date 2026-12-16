@@ -52,6 +52,8 @@ OLHAR_SEFAZ = 300  # segundos entre uma olhada e outra no portal da SEFAZ
 PARADO = 120  # segundos parado esperando a pessoa antes de chamar no celular
 PRONTO, CHAMANDO = "tada.wav", "Windows Exclamation.wav"  # sons dos avisos
 ADIANTAR = 15  # minutos antes da liberacao em que o XML principal que falta ja e pedido (pedido do usuario em 12/12/2026)
+ESPERA_CANCELAR = 10 * 60  # segundos: a carga tem que continuar cancelada na leitura seguinte antes de cancelar no GW
+DE_NOVO_GW, VEZES_GW = 10, 12  # "Vedado cancelamento se existir MDF-e autorizado": tenta de novo a cada 10 minutos, ate 2 horas
 CORREIO = 30 * 60  # segundos entre procuras de CT-e cancelado ainda sem e-mail (abre o GW: nao pode ser toda hora)
 REPETIR = (2, 5, 10)  # minutos ate cada nova tentativa de envio ao WhatsApp nao confirmado (pedido do usuario em 13/12/2026: 3 vezes)
 FALTAR = 10  # quantos XMLs podem faltar na emissao automatica, se a pessoa nao mudar
@@ -205,7 +207,7 @@ class Central:
         self.coladas = []  # cargas coladas no WhatsApp, avisadas pelo whatsapp.py
         self.hist = historico.ler(base)  # tudo o que ja foi emitido
         self.zap, self.ensaio, self.j_avisos, self.j_zap, self.alertei, self.copiei = None, None, None, None, 0, None
-        self.correio, self.correio_em, self.correio_erro = None, 0, ""
+        self.correio, self.correio_em, self.correio_erro, self.cancelando, self.correio_dia, self.correio_modo = None, 0, "", None, "", ""
         self.retomar_zap()
         self.caiu, self.religadas = None, []  # quando o vigia caiu e quando foi religado
         self.desde, self.outro, self.bati = time.time(), None, 0  # Central ligada em outro computador (computador.py)
@@ -379,7 +381,10 @@ class Central:
             if codigo == "frete":
                 falta, hora = vigia.sem_frete(c)[0], vigia.liberada_as(self.base, n)
                 prazo = f" Liberação às {hora:%H:%M}." if hora > datetime.now() else ""
-                r[n, codigo] = f"Carga {n}: " + (f"{falta[0].lower()}{falta[1:]}. Corrija para liberar a emissão.{prazo}" if falta else "frete a verificar.")
+                if falta.startswith("Placa fora da frota"):  # nao e para cadastrar: a carga caiu na conta errada
+                    r[n, codigo] = f"Carga {n}: placa fora da frota. Confira a carga com o Fast Delivery."
+                else:
+                    r[n, codigo] = f"Carga {n}: " + (f"{falta[0].lower()}{falta[1:]}. Corrija para liberar a emissão.{prazo}" if falta else "frete a verificar.")
             elif codigo == "semxml" and c["avisei"]:
                 r[n, codigo] = f"Carga {n}: XMLs não disponíveis no Fast Delivery. Solicite pela Central."
             elif self.adiantar(n):
@@ -750,6 +755,7 @@ class Central:
         self.tentar_sefaz()
         self.sozinha()
         self.ver_zap()
+        self.ver_cancelamento()
         self.ver_correio()
         self.chamar_no_celular()
         self.dar_sinal()
@@ -759,7 +765,7 @@ class Central:
 
     def tentar_sefaz(self):
         """Cargas paradas porque a SEFAZ caiu: com ela fora no portal, espera. Senao tenta UMA na hora marcada; as outras dependem do resultado dela."""
-        if self.gw is not None or self.correio is not None or self.conferindo or not self.olhou or pausada(self.base):
+        if self.gw is not None or self.correio is not None or self.cancelando is not None or self.conferindo or not self.olhou or pausada(self.base):
             return
         agora = datetime.now().isoformat(timespec="seconds")
         vez = [n for n in self.esperando() if not self.presa(n) and emissao(self.base, n)["sefaz"] <= agora and emitir.vigia_em_dia(self.base, self.todas[n][0]["Empresa"])]
@@ -800,10 +806,19 @@ class Central:
             vigia.registrar(self.base, f"Carga {n}: cancelada no Fast Delivery depois de emitida.")
             if emissao(self.base, n).get("zap") == "fila":
                 emitir.anotar(self.base, n, zap="")  # PDF de carga cancelada nao vai para o grupo
-            self.avisar("Carga cancelada após a emissão", f"Carga {n} ({fica[n]['placa']}). {self.o_que_cancelar(n)}", CHAMANDO, f"Carga {n}: cancelada no Fast Delivery após a emissão. Verifique o cancelamento do CT-e e do MDF-e no GW.")
+            auto = self.falta_gw(fica[n])
+            self.avisar("Carga cancelada após a emissão", f"Carga {n} ({fica[n]['placa']}). {self.o_que_cancelar(n)}", PRONTO if auto else CHAMANDO,
+                        f"Carga {n}: cancelada no Fast Delivery após a emissão. " + ("CT-e e MDF-e serão cancelados no GW automaticamente." if auto else "Verifique o cancelamento do CT-e e do MDF-e no GW."))
 
     def o_que_cancelar(self, n):
         x, e = self.desfazer[n], emissao(self.base, n)
+        docs = (f"MDF-e {x['mdfe']} e " if x.get("mdfe") else "") + f"CT-e {x.get('cte')}"
+        if x.get("gw_cancelado"):
+            return f"{docs} cancelados no GW em {datetime.fromisoformat(x['gw_cancelado']):%d/%m às %H:%M}."
+        if self.falta_gw(x):
+            return f"Cancelamento automático no GW: {docs}."
+        if x.get("gw_erro"):
+            return f"Cancelamento automático não concluído ({x['gw_erro']}). " + (f"Cancele no GW o MDF-e {x['mdfe']} e, em seguida, o CT-e {x['cte']}." if x["mdfe"] else f"Cancele no GW o CT-e {x['cte']}.")
         if x["mdfe"] and x["cte"]:
             return f"Cancele no GW o MDF-e {x['mdfe']} e, em seguida, o CT-e {x['cte']}."
         return f"Verifique no GW {('o CT-e ' + x['cte']) if x['cte'] else 'o CT-e'} e o MDF-e desta carga."
@@ -908,6 +923,11 @@ class Central:
             if self.correio.poll() is None:
                 return
             r, self.correio = self.resposta_zap(self.correio), None
+            if self.correio_modo == "conferir":  # conferencia diaria: so avisa se desconectou (a Saude mostra)
+                if not r.get("ok"):
+                    self.avisar("E-mail", f"Outlook da Central desconectado: {r.get('erro') or 'sem resposta'}. Entre de novo nas contas.", CHAMANDO,
+                                "Outlook da Central desconectado. Os e-mails de CT-e cancelado não serão enviados.")
+                return
             if r.get("enviados"):
                 self.aviso = "E-mail de cancelamento enviado: " + ", ".join(f"CT-e {x}" for x in r["enviados"]) + "."
             erro = "" if r.get("ok") else r.get("erro") or "falha no envio"
@@ -915,11 +935,83 @@ class Central:
                 self.avisar("E-mail", f"E-mail de CT-e cancelado não enviado: {erro}.", CHAMANDO, "E-mail de CT-e cancelado não enviado. Verifique na Central.")
             self.correio_erro = erro
             return
-        if self.gw is not None or self.outro or time.time() - self.correio_em < CORREIO or not correio.pendentes(self.base):
+        if self.gw is not None or self.cancelando is not None or self.outro:
             return
-        self.correio_em = time.time()
-        self.correio = subprocess.Popen([str(Path(sys.executable).with_name("python.exe")), str(PROGRAMA / "correio.py"), "cancelados"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL, text=True, encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        hoje = datetime.now().date().isoformat()
+        if time.time() - self.correio_em >= CORREIO and correio.pendentes(self.base):
+            self.correio_em = time.time()
+            self.correio, self.correio_modo = self.rodar("correio.py", "cancelados"), "cancelados"
+        elif self.correio_dia != hoje and vigia.ler_json(self.base / "Programa" / "correio_estado.json", {}).get("em", "")[:10] != hoje:
+            self.correio_dia = hoje  # uma vez por dia: o Outlook continua conectado? (so a Saude mostra; nao usa o GW)
+            self.correio, self.correio_modo = self.rodar("correio.py", "conferir"), "conferir"
+        else:
+            self.correio_dia = hoje
+
+    def rodar(self, *args):
+        return subprocess.Popen([str(Path(sys.executable).with_name("python.exe")), str(PROGRAMA / args[0]), *args[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+
+    @staticmethod
+    def falta_gw(x):
+        """Cancelamento automatico no GW ainda por fazer: nem feito, nem desistido, nem confirmado pela pessoa (Confirmar cancelamento)."""
+        return bool(x.get("cte")) and not x.get("resolvida") and not x.get("gw_erro")
+
+    def guardar_desfazer(self):
+        vigia.gravar(arquivo_desfazer(self.base), json.dumps(self.desfazer, ensure_ascii=False, indent=1))
+
+    def ver_cancelamento(self):
+        """Carga cancelada no Fast Delivery depois de emitida: cancela sozinha no GW o MDF-e e o CT-e (pedido do usuario em 16/12/2026).
+        Espera a leitura seguinte confirmar o cancelamento. Com "Vedado" (a SEFAZ ainda nao viu o MDF-e cancelado), tenta de novo."""
+        if self.cancelando is not None:
+            n, proc = self.cancelando
+            if proc.poll() is None:
+                return
+            self.cancelando, r = None, self.resposta_zap(proc)
+            x = self.desfazer.get(n)
+            if x is None:
+                return
+            agora = datetime.now()
+            if r.get("ok"):
+                x.update(gw_cancelado=agora.isoformat(timespec="seconds"), resolvida=x.get("resolvida") or agora.isoformat(timespec="seconds"))
+                self.correio_em = 0  # o e-mail ao cliente sai na proxima volta
+                texto = f"Carga {n}: " + (f"MDF-e {x['mdfe']} e " if x.get("mdfe") else "") + f"CT-e {x['cte']} cancelados no GW."
+                vigia.registrar(self.base, texto)
+                self.aviso = texto
+                self.avisar("Cancelamento no GW", texto, PRONTO, f"Carga {n}: CT-e e MDF-e cancelados no GW.")
+            elif r.get("esperar") and int(x.get("gw_vez") or 0) < VEZES_GW:
+                x.update(gw_vez=int(x.get("gw_vez") or 0) + 1, gw_quando=(agora + timedelta(minutes=DE_NOVO_GW)).isoformat(timespec="seconds"))
+            else:
+                self.desistir_gw(n, r.get("erro") or "falha no cancelamento")
+            self.guardar_desfazer()
+            self.atualizar()
+            return
+        if self.gw is not None or self.correio is not None and self.correio.poll() is None or self.outro or pausada(self.base):
+            return
+        canceladas, agora = vigia.ler_canceladas(self.base), datetime.now()
+        for n, x in sorted(self.desfazer.items(), key=lambda i: int(i[0])):
+            if not self.falta_gw(x) or n not in canceladas or (x.get("gw_quando") or "") > agora.isoformat(timespec="seconds"):
+                continue
+            try:
+                if (agora - datetime.fromisoformat(x["em"])).total_seconds() < ESPERA_CANCELAR:
+                    continue
+                vencido = next((nome for nome, k, horas in (("MDF-e", "mdfe_em", 24), ("CT-e", "cte_em", 168))
+                                if x.get(k) and agora - datetime.fromisoformat(x[k]) > timedelta(hours=horas)), "")
+            except (KeyError, ValueError):
+                vencido = ""
+            if vencido:
+                self.desistir_gw(n, f"o prazo de cancelamento do {vencido} terminou")
+                self.guardar_desfazer()
+                continue
+            vigia.registrar(self.base, f"Carga {n}: cancelando no GW " + (f"o MDF-e {x['mdfe']} e " if x.get("mdfe") else "") + f"o CT-e {x['cte']}.")
+            self.cancelando = (n, self.rodar("cancelar_gw.py", n))
+            return
+
+    def desistir_gw(self, n, erro):
+        """O automatico nao conseguiu: fica com a pessoa (o botao Confirmar cancelamento volta a valer)."""
+        self.desfazer[n]["gw_erro"] = erro
+        vigia.registrar(self.base, f"Carga {n}: cancelamento automático no GW não concluído: {erro}.")
+        self.avisar("Ação necessária", f"Carga {n}: cancelamento automático no GW não concluído: {erro}. Cancele no GW.", CHAMANDO,
+                    f"Carga {n}: cancelamento automático no GW não concluído. Cancele no GW.")
 
     def whats_auto(self, j):
         """So o nome do grupo e o liga e desliga (pedido do usuario em 11/12/2026). Ligar conecta, confere o grupo e para antes de enviar."""
@@ -1044,7 +1136,7 @@ class Central:
         estado = self.estado_sefaz()
         segura = not self.olhou or pausada(self.base) or estado == "fora" or estado is None and any(not self.presa(x) for x in self.esperando())  # com a SEFAZ caida, carga nova espera o teste
         ordem = sorted(self.todas, key=lambda n: (not self.furou(n), int(n)))  # a escolhida pela pessoa, depois a mais antiga
-        for n in ordem if self.gw is None and self.correio is None else []:  # o e-mail de cancelamento usa o mesmo GW  # primeiro o que pode sair agora: carga esperando XML nao segura a fila
+        for n in ordem if self.gw is None and self.correio is None and self.cancelando is None else []:  # o e-mail de cancelamento usa o mesmo GW  # primeiro o que pode sair agora: carga esperando XML nao segura a fila
             c, (codigo, _, falta) = self.todas[n]
             e = emissao(self.base, n)
             if codigo != "pronta" or vigia.antiga(self.base, n) or self.presa(n):
@@ -1254,6 +1346,9 @@ class Central:
             x, br = self.desfazer[n], lambda t, horas: f"{datetime.fromisoformat(t) + timedelta(hours=horas):%d/%m às %H:%M}"
             prazos = [f"{nome} até {br(x[k], horas)}" for nome, k, horas in (("MDF-e", "mdfe_em", 24), ("CT-e", "cte_em", 168)) if x[k]]
             textos = [f"Cancelada no Fast Delivery em {br(x['em'], 0)}. {self.o_que_cancelar(n)}"] + (["Prazo usual de cancelamento: " + "; ".join(prazos) + "."] if prazos else [])
+            if self.falta_gw(x) or x.get("gw_cancelado"):  # o automatico cuida: sem botao de confirmar
+                fim = "As emissões automáticas deste caminhão voltam depois do cancelamento no GW." if self.falta_gw(x) else ""
+                return rotulo, tom, dados, (*textos[:1 if x.get("gw_cancelado") else 2], *([fim] if fim else [])), (("pasta",) if any(self.pasta_placa().glob("*.pdf")) else ())
             return rotulo, tom, dados, (*textos, "As emissões automáticas deste caminhão estão suspensas até a confirmação."), ("resolvida",) + (("pasta",) if any(self.pasta_placa().glob("*.pdf")) else ())
         if n != self.sel:
             return rotulo, tom, dados, None, None
@@ -1406,9 +1501,9 @@ class Central:
             self.emitir(n)
 
     def emitir(self, n, auto=False):
-        if self.correio is not None and self.correio.poll() is None:  # usa o mesmo GW: os dois juntos travariam
+        if self.correio is not None and self.correio.poll() is None or self.cancelando is not None:  # usam o mesmo GW: juntos travariam
             if not auto:
-                messagebox.showinfo("Emissão", "Aguarde o envio do e-mail de CT-e cancelado (cerca de 1 minuto) e clique de novo.", parent=self.raiz)
+                messagebox.showinfo("Emissão", "Aguarde o cancelamento ou o e-mail de CT-e cancelado em andamento (1 a 3 minutos) e clique de novo.", parent=self.raiz)
             return
         c = self.todas[n][0]
         # marca antes de comecar: se a Central fechar no meio, nao recomeca sozinha

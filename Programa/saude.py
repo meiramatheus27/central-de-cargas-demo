@@ -58,6 +58,8 @@ def itens(base, agora=None):
     cfg = avisos.ler(base)
     saida.append(("Notificações no celular", "Ativadas" if cfg.get("celular") and cfg.get("canal") else "Desativadas", "verde" if cfg.get("celular") else "amarelo"))
     saida.append(("WhatsApp automático", "Ativado" if zap.ligado(base) else "Desativado", "verde" if zap.ligado(base) else "cinza"))
+    o = vigia.ler_json(base / "Programa" / "correio_estado.json", {})  # 16/12/2026: Outlook do e-mail de CT-e cancelado
+    saida.append(("E-mail (Outlook)", ("Conectado" if o["conectado"] else "Desconectado") if o else "Não verificado", ("verde" if o["conectado"] else "vermelho") if o else "cinza"))
 
     for empresa in CONTAS:
         d = cfg.get("certificados", {}).get(empresa)

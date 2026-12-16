@@ -260,6 +260,7 @@ foreach ($c in $cargas) {
     $confirmar = $veic.EndsWith('?'); $veic = $veic.TrimEnd('?')
     $frete = [decimal]0; $freteOk = ($lojas.Count -gt 0); $partes = @()
     if ($erroTabela) { $freteOk = $false; $avisos += $erroTabela }
+    elseif (-not $placas.ContainsKey($c.Placa)) { $freteOk = $false; $avisos += 'Placa fora da frota: confira a carga com o Fast Delivery' }  # 15/12/2026: a 0000 (placa desconhecida) caiu na conta da Empresa B
     elseif (-not $veic) { $freteOk = $false; $avisos += 'Tipo de veículo não informado em placas.csv' }
     foreach ($j in ($lojas.Values | Sort-Object @{e = { if ($ordem.ContainsKey([int]$_.Num)) { $ordem[[int]$_.Num] } else { 9999 } } }, @{e = 'Qtd'; Descending = $true }, Num)) {
         $nome = $j.Nome

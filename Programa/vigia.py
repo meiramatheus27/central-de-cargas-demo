@@ -772,7 +772,7 @@ def conferir(base):
     return ler_json(base / "Programa" / "resumo.json", [])
 
 
-SEM_FRETE = (("sem frete na tabela", "Loja sem frete na tabela"), ("Frete inválido na tabela", "Frete inválido na tabela"), ("Tipo de veículo não informado", "Tipo de veículo não informado"))
+SEM_FRETE = (("sem frete na tabela", "Loja sem frete na tabela"), ("Frete inválido na tabela", "Frete inválido na tabela"), ("Tipo de veículo não informado", "Tipo de veículo não informado"), ("Placa fora da frota", "Placa fora da frota"))
 
 
 def sem_frete(c):
@@ -796,7 +796,7 @@ def mudancas(resumo, estado, espera=lambda numero: ""):
             novo = f"cadastro|{cadastro}"
         if estado.get(c["Carga"]) != novo:
             if cadastro:
-                txt = f"{cadastro}. Corrija para liberar a emissão"
+                txt = cadastro if cadastro.startswith("Placa fora da frota") else f"{cadastro}. Corrija para liberar a emissão"  # placa estranha: nao e para cadastrar
             elif ate:
                 txt = f"nova carga com {c['Total']} notas. Liberação às {ate}"
             elif pronta:

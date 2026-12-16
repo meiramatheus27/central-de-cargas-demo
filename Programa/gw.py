@@ -669,6 +669,10 @@ def emitir_tudo(ctx, pagina, d, hoje, avisos):
     cte = emitir.procurar_cte(ctx, d)
     tempo.passo("procurar CT-e")
     if cte:
+        dono = emitir.dono_do_cte(BASE, numero, cte["numero"])
+        if dono:  # 15/12/2026: a 0000 reaproveitou o CT-e 3026 da 0000 cancelada, com romaneio, ordem das lojas e destino da outra
+            raise Problema(f"o CT-e {int(cte['numero'])} foi emitido para a carga {dono}, cancelada no Fast Delivery, e tem as mesmas notas. "
+                           f"Ele precisa ser cancelado no GW antes de emitir esta carga")
         print(f"O CT-e {int(cte['numero'])} desta carga já está no GW ({emitir.STATUS[cte['status']]}). Vou continuar dele.", flush=True)
         d.update({k: diario[k] for k in ("motorista_gw", "cavalo") if diario.get(k)})
         if not d.get("cavalo"):  # o CT-e foi salvo pela pessoa: o manifesto tem que vir com o motorista e o cavalo de sempre

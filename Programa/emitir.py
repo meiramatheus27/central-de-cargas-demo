@@ -133,6 +133,14 @@ def procurar_cte(ctx, d, onde=STATUS):
     return achados[0] if achados else None
 
 
+def dono_do_cte(base, numero, cte):
+    """Outra carga que ja tem este CT-e no diario (a cancelada que esta foi substituir). Vazio se for desta carga ou de ninguem."""
+    for arq in sorted((base / "Programa" / "emissao").glob("*.json")):
+        if arq.stem != str(numero) and arq.stem.isdigit() and str(vigia.ler_json(arq, {}).get("cte") or "").lstrip("0") == str(int(cte)):
+            return arq.stem
+    return ""
+
+
 def conta_certa(ctx, empresa):
     """Os CT-es recentes desta conta tem que ser da empresa da carga (evita emitir pela empresa errada)."""
     for dias in (20, 180):  # conta que emite pouco: olha mais para tras
@@ -250,7 +258,25 @@ def botao_transmitir(pagina):
     raise Problema("não achei o botão Salvar e Transmitir")
 
 
+def ler_agora(base, segundos=150):
+    """Pede ao vigia uma leitura do Fast Delivery agora e espera ela terminar (15/12/2026: a 0000 foi cancelada 1 minuto depois do CT-e).
+    Se o vigia nao responder no prazo, segue com a ultima leitura."""
+    olhou = base / "Programa" / "vigia_agora.json"
+    if not olhou.exists() or time.time() - olhou.stat().st_mtime > 20 * 60:
+        return False  # vigia parado: ainda_vale cuida
+    antes = olhou.stat().st_mtime
+    (base / "Programa" / vigia.VERIFICAR).touch()
+    print("Conferindo a carga no Fast Delivery antes de transmitir...", flush=True)
+    fim = time.time() + segundos
+    while time.time() < fim:
+        if olhou.exists() and olhou.stat().st_mtime > antes:
+            return True
+        time.sleep(3)
+    return False
+
+
 def transmitir_cte(ctx, pagina, f, d, base, avisos):
+    ler_agora(base)
     ainda_vale(base, d["numero"], d["empresa"])
     # sem pergunta (pedido do usuario em 11/12/2026): a conferencia logo abaixo e que decide
     print(f"CT-e: {len(d['notas'])} notas, R$ {d['valor']}, frete {d['frete']}, {d['placa']}, para {d['nome_destino']}", flush=True)
