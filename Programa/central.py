@@ -238,11 +238,13 @@ class Central:
         except OSError:
             return  # OneDrive fora agora: fica como estava
         if self.outro and not antes:
+            vigia.registrar(self.base, f"Central em espera: a Central de {self.outro} está ativa e ligou antes desta.")  # 16/12/2026: sem isto nao se soube por que o monitoramento parou as 12:05
             if self.vigia_ligado():
                 (self.base / "Programa" / vigia.PARAR).touch()
             if hasattr(self, "luz"):
                 vigia.avisar("Central em espera", f"A Central está ativa em {self.outro}. Monitoramento e emissões em espera neste computador.", CHAMANDO)
         elif antes and not self.outro:
+            vigia.registrar(self.base, f"A Central de {antes} foi fechada ou parou de responder: esta voltou a ficar ativa.")
             self.aviso = f"A Central em {antes} foi fechada. Monitoramento ativado neste computador."
             if not self.vigia_ligado():
                 self.ligar_fn()
