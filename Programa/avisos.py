@@ -166,9 +166,9 @@ def alertas(base, hoje=None):
             saida.append((f"certificado {empresa}", f"O certificado digital da {empresa} {quando} ({date.fromisoformat(d):%d/%m/%Y}). Renove para continuar emitindo."))
     for empresa, x in vigia.ler_json(base / "Programa" / "mdfe_abertos.json", {}).items():
         velhos = [m for m in x["abertos"] if (hoje - date.fromisoformat(m["data"])).days >= ABERTO]
-        if velhos:
+        if velhos and x.get("falhou"):  # 16/12/2026: a Central encerra sozinha; o lembrete e so para quando nao conseguiu
             saida.append((f"mdfe {empresa}", f"MDF-e em aberto há {ABERTO} dias ou mais ({empresa}): " + ", ".join(f"{m['numero']} ({m['placa']}, {date.fromisoformat(m['data']):%d/%m})" for m in velhos[:4])
-                          + (f" e mais {len(velhos) - 4}" if len(velhos) > 4 else "") + f". Consulta de {x['visto'][8:10]}/{x['visto'][5:7]}. Se a viagem terminou, encerre no GW."))
+                          + (f" e mais {len(velhos) - 4}" if len(velhos) > 4 else "") + f". Consulta de {x['visto'][8:10]}/{x['visto'][5:7]}. O encerramento automático não foi concluído: encerre no GW."))
     copia = vigia.ler_json(base / "Programa" / "copia.json", {})
     if copia.get("pasta") and (hoje - date.fromisoformat(copia["em"][:10])).days >= SEM_COPIA:
         saida.append(("copia", f"Cópia de segurança externa sem atualização desde {date.fromisoformat(copia['em'][:10]):%d/%m}. Conecte o pendrive ou verifique a pasta em Configurações."))

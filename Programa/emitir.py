@@ -811,14 +811,20 @@ def guardar_abertos(ctx, empresa, menos, base, dias=30):
             return
         with open(vigia.cadastro(base, "placas.csv"), encoding="utf-8-sig", newline="") as f:
             frota = {l["placa"].strip().upper() for l in csv.DictReader(f, delimiter=";") if l["empresa"] == empresa}
-        textos, abertos = {}, []
-        for idm, (numero, de, ate) in abertos_da_placa(ctx, sorted(frota), menos, dias, textos=textos).items():
-            datas = [f"{a}-{m}-{x}" for x, m, a in re.findall(r"\b(\d\d)/(\d\d)/(\d{4})\b", textos[idm])]
-            data = next((x for x in datas if de.isoformat() <= x <= ate.isoformat()), ate.isoformat())
-            abertos.append({"placa": next(x for x in sorted(frota) if x in textos[idm]), "numero": numero.lstrip("0"), "data": data})
-        vigia.gravar(arq, json.dumps({**tudo, empresa: {"visto": hoje.isoformat(), "abertos": sorted(abertos, key=lambda x: x["data"])}}, ensure_ascii=False, indent=1))
+        abertos = [{k: m[k] for k in ("placa", "numero", "data")} for m in abertos_da_frota(ctx, frota, menos, dias)]
+        vigia.gravar(arq, json.dumps({**tudo, empresa: {"visto": hoje.isoformat(), "abertos": abertos}}, ensure_ascii=False, indent=1))
     except Exception:
         pass
+
+
+def abertos_da_frota(ctx, frota, menos="", dias=30):
+    """MDF-es ainda abertos destas placas, do mais antigo ao mais novo: [{placa, numero, data, id, de, ate}]. So le."""
+    textos, abertos = {}, []
+    for idm, (numero, de, ate) in abertos_da_placa(ctx, sorted(frota), menos, dias, textos=textos).items():
+        datas = [f"{a}-{m}-{x}" for x, m, a in re.findall(r"\b(\d\d)/(\d\d)/(\d{4})\b", textos[idm])]
+        data = next((x for x in datas if de.isoformat() <= x <= ate.isoformat()), ate.isoformat())
+        abertos.append({"placa": next(x for x in sorted(frota) if x in textos[idm]), "numero": numero.lstrip("0"), "data": data, "id": idm, "de": de, "ate": ate})
+    return sorted(abertos, key=lambda x: x["data"])
 
 
 def depois_do_cte(ctx, pagina, d, c, base, avisos):

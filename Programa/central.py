@@ -42,6 +42,7 @@ import visual as v
 import whatsapp
 import zap
 import correio
+import encerrar_gw
 
 PROGRAMA = Path(__file__).resolve().parent
 # situacao -> cor da etiqueta, na ordem em que aparecem na lista
@@ -54,6 +55,7 @@ PRONTO, CHAMANDO = "tada.wav", "Windows Exclamation.wav"  # sons dos avisos
 ADIANTAR = 15  # minutos antes da liberacao em que o XML principal que falta ja e pedido (pedido do usuario em 12/12/2026)
 ESPERA_CANCELAR = 10 * 60  # segundos: a carga tem que continuar cancelada na leitura seguinte antes de cancelar no GW
 DE_NOVO_GW, VEZES_GW = 10, 12  # "Vedado cancelamento se existir MDF-e autorizado": tenta de novo a cada 10 minutos, ate 2 horas
+ENCERRAR = 3 * 3600  # segundos entre tentativas de encerrar os MDF-es abertos ha 5 dias ou mais
 CORREIO = 30 * 60  # segundos entre procuras de CT-e cancelado ainda sem e-mail (abre o GW: nao pode ser toda hora)
 REPETIR = (2, 5, 10)  # minutos ate cada nova tentativa de envio ao WhatsApp nao confirmado (pedido do usuario em 13/12/2026: 3 vezes)
 FALTAR = 10  # quantos XMLs podem faltar na emissao automatica, se a pessoa nao mudar
@@ -208,6 +210,8 @@ class Central:
         self.hist = historico.ler(base)  # tudo o que ja foi emitido
         self.zap, self.ensaio, self.j_avisos, self.j_zap, self.alertei, self.copiei = None, None, None, None, 0, None
         self.correio, self.correio_em, self.correio_erro, self.cancelando, self.correio_dia, self.correio_modo = None, 0, "", None, "", ""
+        self.encerrar_em = 0
+        self.de_verdade = Path(base).resolve() == PROGRAMA.parent.resolve()  # correio/cancelar/encerrar usam a pasta deles: so a Central de verdade chama (os testes usam outra base)
         self.retomar_zap()
         self.caiu, self.religadas = None, []  # quando o vigia caiu e quando foi religado
         self.desde, self.outro, self.bati = time.time(), None, 0  # Central ligada em outro computador (computador.py)
@@ -935,7 +939,7 @@ class Central:
                 self.avisar("E-mail", f"E-mail de CT-e cancelado não enviado: {erro}.", CHAMANDO, "E-mail de CT-e cancelado não enviado. Verifique na Central.")
             self.correio_erro = erro
             return
-        if self.gw is not None or self.cancelando is not None or self.outro:
+        if self.gw is not None or self.cancelando is not None or self.outro or not self.de_verdade:
             return
         hoje = datetime.now().date().isoformat()
         if time.time() - self.correio_em >= CORREIO and correio.pendentes(self.base):
@@ -948,6 +952,8 @@ class Central:
             self.correio_dia = hoje
 
     def rodar(self, *args):
+        if not self.de_verdade:
+            raise RuntimeError("Central de teste: correio, cancelamento e encerramento usam o GW e o Outlook de verdade")
         return subprocess.Popen([str(Path(sys.executable).with_name("python.exe")), str(PROGRAMA / args[0]), *args[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, text=True, encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
 
@@ -967,6 +973,11 @@ class Central:
             if proc.poll() is None:
                 return
             self.cancelando, r = None, self.resposta_zap(proc)
+            if n == "encerrar":  # sem aviso (pedido do usuario em 16/12/2026); se falhar, o lembrete continua
+                vigia.registrar(self.base, ("MDF-es abertos há 5 dias ou mais encerrados: " + ", ".join(r["encerrados"]) + "." if r.get("encerrados") else "")
+                                + (f" Encerramento automático não concluído: {r['erro']}." if r.get("erro") else ""))
+                self.atualizar()
+                return
             x = self.desfazer.get(n)
             if x is None:
                 return
@@ -985,7 +996,7 @@ class Central:
             self.guardar_desfazer()
             self.atualizar()
             return
-        if self.gw is not None or self.correio is not None and self.correio.poll() is None or self.outro or pausada(self.base):
+        if self.gw is not None or self.correio is not None and self.correio.poll() is None or self.outro or pausada(self.base) or not self.de_verdade:
             return
         canceladas, agora = vigia.ler_canceladas(self.base), datetime.now()
         for n, x in sorted(self.desfazer.items(), key=lambda i: int(i[0])):
@@ -1005,6 +1016,9 @@ class Central:
             vigia.registrar(self.base, f"Carga {n}: cancelando no GW " + (f"o MDF-e {x['mdfe']} e " if x.get("mdfe") else "") + f"o CT-e {x['cte']}.")
             self.cancelando = (n, self.rodar("cancelar_gw.py", n))
             return
+        if time.time() - self.encerrar_em >= ENCERRAR and encerrar_gw.velhos(self.base):
+            self.encerrar_em = time.time()
+            self.cancelando = ("encerrar", self.rodar("encerrar_gw.py"))
 
     def desistir_gw(self, n, erro):
         """O automatico nao conseguiu: fica com a pessoa (o botao Confirmar cancelamento volta a valer)."""
