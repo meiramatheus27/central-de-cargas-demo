@@ -810,7 +810,7 @@ class Central:
             vigia.registrar(self.base, f"Carga {n}: cancelada no Fast Delivery depois de emitida.")
             if emissao(self.base, n).get("zap") == "fila":
                 emitir.anotar(self.base, n, zap="")  # PDF de carga cancelada nao vai para o grupo
-            auto = self.falta_gw(fica[n])
+            auto = self.sozinha_no_gw(fica[n])
             self.avisar("Carga cancelada após a emissão", f"Carga {n} ({fica[n]['placa']}). {self.o_que_cancelar(n)}", PRONTO if auto else CHAMANDO,
                         f"Carga {n}: cancelada no Fast Delivery após a emissão. " + ("CT-e e MDF-e serão cancelados no GW automaticamente." if auto else "Verifique o cancelamento do CT-e e do MDF-e no GW."))
 
@@ -819,7 +819,7 @@ class Central:
         docs = (f"MDF-e {x['mdfe']} e " if x.get("mdfe") else "") + f"CT-e {x.get('cte')}"
         if x.get("gw_cancelado"):
             return f"{docs} cancelados no GW em {datetime.fromisoformat(x['gw_cancelado']):%d/%m às %H:%M}."
-        if self.falta_gw(x):
+        if self.sozinha_no_gw(x):
             return f"Cancelamento automático no GW: {docs}."
         if x.get("gw_erro"):
             return f"Cancelamento automático não concluído ({x['gw_erro']}). " + (f"Cancele no GW o MDF-e {x['mdfe']} e, em seguida, o CT-e {x['cte']}." if x["mdfe"] else f"Cancele no GW o CT-e {x['cte']}.")
@@ -961,6 +961,10 @@ class Central:
     def falta_gw(x):
         """Cancelamento automatico no GW ainda por fazer: nem feito, nem desistido, nem confirmado pela pessoa (Confirmar cancelamento)."""
         return bool(x.get("cte")) and not x.get("resolvida") and not x.get("gw_erro")
+
+    def sozinha_no_gw(self, x):
+        """So a Central de verdade cancela no GW: numa de teste a carga fica com o botao Confirmar cancelamento."""
+        return self.de_verdade and self.falta_gw(x)
 
     def guardar_desfazer(self):
         vigia.gravar(arquivo_desfazer(self.base), json.dumps(self.desfazer, ensure_ascii=False, indent=1))
@@ -1360,8 +1364,8 @@ class Central:
             x, br = self.desfazer[n], lambda t, horas: f"{datetime.fromisoformat(t) + timedelta(hours=horas):%d/%m às %H:%M}"
             prazos = [f"{nome} até {br(x[k], horas)}" for nome, k, horas in (("MDF-e", "mdfe_em", 24), ("CT-e", "cte_em", 168)) if x[k]]
             textos = [f"Cancelada no Fast Delivery em {br(x['em'], 0)}. {self.o_que_cancelar(n)}"] + (["Prazo usual de cancelamento: " + "; ".join(prazos) + "."] if prazos else [])
-            if self.falta_gw(x) or x.get("gw_cancelado"):  # o automatico cuida: sem botao de confirmar
-                fim = "As emissões automáticas deste caminhão voltam depois do cancelamento no GW." if self.falta_gw(x) else ""
+            if self.sozinha_no_gw(x) or x.get("gw_cancelado"):  # o automatico cuida: sem botao de confirmar
+                fim = "As emissões automáticas deste caminhão voltam depois do cancelamento no GW." if self.sozinha_no_gw(x) else ""
                 return rotulo, tom, dados, (*textos[:1 if x.get("gw_cancelado") else 2], *([fim] if fim else [])), (("pasta",) if any(self.pasta_placa().glob("*.pdf")) else ())
             return rotulo, tom, dados, (*textos, "As emissões automáticas deste caminhão estão suspensas até a confirmação."), ("resolvida",) + (("pasta",) if any(self.pasta_placa().glob("*.pdf")) else ())
         if n != self.sel:

@@ -264,13 +264,16 @@ def ler_agora(base, segundos=150):
     olhou = base / "Programa" / "vigia_agora.json"
     if not olhou.exists() or time.time() - olhou.stat().st_mtime > 20 * 60:
         return False  # vigia parado: ainda_vale cuida
-    antes = olhou.stat().st_mtime
-    (base / "Programa" / vigia.VERIFICAR).touch()
+    antes, pedido = olhou.stat().st_mtime, base / "Programa" / vigia.VERIFICAR
+    pedido.touch()
     print("Conferindo a carga no Fast Delivery antes de transmitir...", flush=True)
-    fim = time.time() + segundos
-    while time.time() < fim:
+    inicio = time.time()
+    while time.time() < inicio + segundos:
         if olhou.exists() and olhou.stat().st_mtime > antes:
             return True
+        if pedido.exists() and time.time() - inicio > 30 and not vigia.ligado(vigia.TRAVA):
+            pedido.unlink(missing_ok=True)
+            return False  # monitoramento desligado: ninguem vai atender o pedido
         time.sleep(3)
     return False
 
