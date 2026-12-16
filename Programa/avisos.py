@@ -97,12 +97,13 @@ def canal_comando(canal):
 
 
 def mandar(canal, texto, urgente=False, pausar=False):
-    """urgente: o ntfy toca mais forte, mostra o sinal de atencao e o botao Abrir notebook. So para o que depende da pessoa.
+    """urgente: mostra o sinal de atencao e o botao Abrir notebook. So para o que depende da pessoa.
+    Prioridade normal (16/12/2026, pedido do usuario): no celular dele as de prioridade alta chegam ao ntfy mas nao aparecem.
     pausar: poe o botao Pausar emissoes. Vai em JSON para os acentos dos botoes chegarem certos."""
     acoes = [{"action": "view", "label": "Abrir notebook", "url": ACESSO, "clear": True}] if urgente else []
     if pausar:
         acoes.append({"action": "http", "label": "Pausar emissões", "url": f"{SERVIDOR}/{canal_comando(canal)}", "method": "POST", "body": PAUSAR, "clear": True})
-    dados = {"topic": canal, "title": "Central de Cargas", "message": texto, **({"priority": 4, "tags": ["warning"]} if urgente else {}), **({"actions": acoes} if acoes else {})}
+    dados = {"topic": canal, "title": "Central de Cargas", "message": texto, **({"tags": ["warning"]} if urgente else {}), **({"actions": acoes} if acoes else {})}
     pedido = urllib.request.Request(SERVIDOR, data=json.dumps(dados, ensure_ascii=False).encode("utf-8"), headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"})
     urllib.request.urlopen(pedido, timeout=20).read()
 
@@ -119,7 +120,7 @@ def sinal(canal, vivo=True):
     """Aviso de Central parada: fica agendada no ntfy uma mensagem para daqui a 40 minutos, e cada sinal de vida troca a anterior por outra.
     Se o computador desligar, a internet cair ou a Central fechar, ninguem renova e ela chega. O ntfy gratuito aceita 250 mensagens por dia: 15 minutos da 96."""
     texto = f"Central sem resposta desde {datetime.now():%H:%M}. O monitoramento e as emissões estão parados. Verifique o computador."
-    cabecalho = {"Title": "Central de Cargas", "User-Agent": "Mozilla/5.0", **({"At": f"{SILENCIO}m", "Priority": "high", "Tags": "warning"} if vivo else {})}
+    cabecalho = {"Title": "Central de Cargas", "User-Agent": "Mozilla/5.0", **({"At": f"{SILENCIO}m", "Tags": "warning"} if vivo else {})}
     pedido = urllib.request.Request(f"{SERVIDOR}/{canal}/central-parada", data=texto.encode("utf-8") if vivo else None, headers=cabecalho, method="POST" if vivo else "DELETE")
     urllib.request.urlopen(pedido, timeout=20).read()
 
