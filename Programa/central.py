@@ -41,6 +41,7 @@ import vigia
 import visual as v
 import whatsapp
 import zap
+import correio
 
 PROGRAMA = Path(__file__).resolve().parent
 # situacao -> cor da etiqueta, na ordem em que aparecem na lista
@@ -51,6 +52,7 @@ OLHAR_SEFAZ = 300  # segundos entre uma olhada e outra no portal da SEFAZ
 PARADO = 120  # segundos parado esperando a pessoa antes de chamar no celular
 PRONTO, CHAMANDO = "tada.wav", "Windows Exclamation.wav"  # sons dos avisos
 ADIANTAR = 15  # minutos antes da liberacao em que o XML principal que falta ja e pedido (pedido do usuario em 12/12/2026)
+CORREIO = 30 * 60  # segundos entre procuras de CT-e cancelado ainda sem e-mail (abre o GW: nao pode ser toda hora)
 REPETIR = (2, 5, 10)  # minutos ate cada nova tentativa de envio ao WhatsApp nao confirmado (pedido do usuario em 13/12/2026: 3 vezes)
 FALTAR = 10  # quantos XMLs podem faltar na emissao automatica, se a pessoa nao mudar
 ABAS = ("Emissão automática", "WhatsApp", "Avisos", "Cópia de segurança", "Contas")  # abas de Configuracoes
@@ -203,6 +205,7 @@ class Central:
         self.coladas = []  # cargas coladas no WhatsApp, avisadas pelo whatsapp.py
         self.hist = historico.ler(base)  # tudo o que ja foi emitido
         self.zap, self.ensaio, self.j_avisos, self.j_zap, self.alertei, self.copiei = None, None, None, None, 0, None
+        self.correio, self.correio_em, self.correio_erro = None, 0, ""
         self.retomar_zap()
         self.caiu, self.religadas = None, []  # quando o vigia caiu e quando foi religado
         self.desde, self.outro, self.bati = time.time(), None, 0  # Central ligada em outro computador (computador.py)
@@ -747,6 +750,7 @@ class Central:
         self.tentar_sefaz()
         self.sozinha()
         self.ver_zap()
+        self.ver_correio()
         self.chamar_no_celular()
         self.dar_sinal()
         self.mandar_resumo()
@@ -755,7 +759,7 @@ class Central:
 
     def tentar_sefaz(self):
         """Cargas paradas porque a SEFAZ caiu: com ela fora no portal, espera. Senao tenta UMA na hora marcada; as outras dependem do resultado dela."""
-        if self.gw is not None or self.conferindo or not self.olhou or pausada(self.base):
+        if self.gw is not None or self.correio is not None or self.conferindo or not self.olhou or pausada(self.base):
             return
         agora = datetime.now().isoformat(timespec="seconds")
         vez = [n for n in self.esperando() if not self.presa(n) and emissao(self.base, n)["sefaz"] <= agora and emitir.vigia_em_dia(self.base, self.todas[n][0]["Empresa"])]
@@ -898,6 +902,25 @@ class Central:
             self.zap = (n, self.rodar_zap("enviar", n))
             return
 
+    def ver_correio(self):
+        """CT-e de carga cancelada depois de emitida, ja cancelado no GW: PDF e e-mail ao cliente pelo Outlook da empresa (pedido do usuario em 15/12/2026)."""
+        if self.correio is not None:
+            if self.correio.poll() is None:
+                return
+            r, self.correio = self.resposta_zap(self.correio), None
+            if r.get("enviados"):
+                self.aviso = "E-mail de cancelamento enviado: " + ", ".join(f"CT-e {x}" for x in r["enviados"]) + "."
+            erro = "" if r.get("ok") else r.get("erro") or "falha no envio"
+            if erro and erro != self.correio_erro:  # o mesmo erro a cada meia hora so avisa uma vez
+                self.avisar("E-mail", f"E-mail de CT-e cancelado não enviado: {erro}.", CHAMANDO, "E-mail de CT-e cancelado não enviado. Verifique na Central.")
+            self.correio_erro = erro
+            return
+        if self.gw is not None or self.outro or time.time() - self.correio_em < CORREIO or not correio.pendentes(self.base):
+            return
+        self.correio_em = time.time()
+        self.correio = subprocess.Popen([str(Path(sys.executable).with_name("python.exe")), str(PROGRAMA / "correio.py"), "cancelados"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, text=True, encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+
     def whats_auto(self, j):
         """So o nome do grupo e o liga e desliga (pedido do usuario em 11/12/2026). Ligar conecta, confere o grupo e para antes de enviar."""
         self.j_zap = j
@@ -1021,7 +1044,7 @@ class Central:
         estado = self.estado_sefaz()
         segura = not self.olhou or pausada(self.base) or estado == "fora" or estado is None and any(not self.presa(x) for x in self.esperando())  # com a SEFAZ caida, carga nova espera o teste
         ordem = sorted(self.todas, key=lambda n: (not self.furou(n), int(n)))  # a escolhida pela pessoa, depois a mais antiga
-        for n in ordem if self.gw is None else []:  # primeiro o que pode sair agora: carga esperando XML nao segura a fila
+        for n in ordem if self.gw is None and self.correio is None else []:  # o e-mail de cancelamento usa o mesmo GW  # primeiro o que pode sair agora: carga esperando XML nao segura a fila
             c, (codigo, _, falta) = self.todas[n]
             e = emissao(self.base, n)
             if codigo != "pronta" or vigia.antiga(self.base, n) or self.presa(n):
@@ -1383,6 +1406,10 @@ class Central:
             self.emitir(n)
 
     def emitir(self, n, auto=False):
+        if self.correio is not None and self.correio.poll() is None:  # usa o mesmo GW: os dois juntos travariam
+            if not auto:
+                messagebox.showinfo("Emissão", "Aguarde o envio do e-mail de CT-e cancelado (cerca de 1 minuto) e clique de novo.", parent=self.raiz)
+            return
         c = self.todas[n][0]
         # marca antes de comecar: se a Central fechar no meio, nao recomeca sozinha
         emitir.anotar(self.base, n, aviso="", sefaz="", **({"auto": datetime.now().isoformat(timespec="seconds")} if auto else {}))
