@@ -24,6 +24,7 @@ except ImportError:  # computador novo, sem a biblioteca do visual
     messagebox.showerror("Central de Cargas", "Falta instalar o visual da Central. No PowerShell:\n\npy -m pip install customtkinter")
     raise
 
+import atualizar
 import avisos
 import cofre
 import complementar
@@ -211,6 +212,7 @@ class Central:
         self.zap, self.ensaio, self.j_avisos, self.j_zap, self.alertei, self.copiei = None, None, None, None, 0, None
         self.correio, self.correio_em, self.correio_erro, self.cancelando, self.correio_dia, self.correio_modo = None, 0, "", None, "", ""
         self.encerrar_em = 0
+        self.versao_em, self.versao_nova = time.time(), None  # atualizacao automatica: quando conferiu o pacote, e o que achou
         self.de_verdade = Path(base).resolve() == PROGRAMA.parent.resolve()  # correio/cancelar/encerrar usam a pasta deles: so a Central de verdade chama (os testes usam outra base)
         self.retomar_zap()
         self.caiu, self.religadas = None, []  # quando o vigia caiu e quando foi religado
@@ -240,6 +242,35 @@ class Central:
             self.aviso = f"A Central em {antes} foi fechada. Monitoramento ativado neste computador."
             if not self.vigia_ligado():
                 self.ligar_fn()
+
+    def ver_versao(self):
+        """Em espera (outro computador emitindo), de 10 em 10 minutos: se o pacote tem programa mais novo, troca e reabre a Central."""
+        if self.versao_nova:
+            zip_, m = self.versao_nova
+            self.versao_nova = None
+            try:
+                mudou = atualizar.aplicar(self.base, zip_, m)
+            except (OSError, ValueError, KeyError) as e:
+                vigia.registrar(self.base, f"Atualização automática não aplicada: {e}")
+                return
+            vigia.registrar(self.base, f"Programa atualizado pelo pacote ({len(mudou)} arquivos). Reabrindo a Central.")
+            atualizar.reabrir(self.base)
+            self.raiz.destroy()
+            return
+        if not self.de_verdade or self.versao_em == -1 or time.time() - self.versao_em < atualizar.CONFERIR:
+            return
+        self.versao_em = -1  # conferindo agora
+
+        def conferir():
+            try:
+                pasta = pacote.destino(self.base)
+                m = atualizar.nova(self.base, pasta / "arquivos.zip") if pasta else None
+                self.versao_nova = (pasta / "arquivos.zip", m) if m else None
+            except OSError:
+                pass  # OneDrive fora agora: confere na proxima vez
+            self.versao_em = time.time()
+
+        threading.Thread(target=conferir, daemon=True).start()
 
     def desenhar(self):
         r = self.raiz
@@ -751,6 +782,7 @@ class Central:
         self.ver_outro()
         if self.outro:
             self.atualizar()
+            self.ver_versao()
             return
         self.religar()
         self.ver_coladas()
@@ -1118,7 +1150,7 @@ class Central:
                     historico.copiar(self.base)
                 except OSError:
                     vigia.registrar(self.base, "Não consegui fazer a cópia de segurança de hoje.")
-            if primeira:
+            if primeira or pacote.mudou(self.base):  # programa novo neste computador: o outro se atualiza pelo pacote
                 try:
                     pacote.montar(self.base)  # o instalador no OneDrive sempre com o programa de hoje
                 except OSError:
@@ -1673,7 +1705,22 @@ class Central:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", type=Path, default=PROGRAMA.parent)
-    base = ap.parse_args().base
+    ap.add_argument("--atualizada", action="store_true")  # reaberta pela atualizacao automatica: espera a anterior fechar
+    args = ap.parse_args()
+    base = args.base
+    if args.atualizada:
+        atualizar.esperar_fechar("Local\\CentralDeCargas", vigia.ligado)
+    elif Path(base).resolve() == PROGRAMA.parent.resolve() and not vigia.ligado("Local\\CentralDeCargas"):
+        try:  # ao abrir: se o pacote no OneDrive tem programa mais novo, troca antes de comecar
+            pasta = pacote.destino(base)
+            m = atualizar.nova(base, pasta / "arquivos.zip") if pasta else None
+            if m:
+                mudou = atualizar.aplicar(base, pasta / "arquivos.zip", m)
+                vigia.registrar(base, f"Programa atualizado pelo pacote ao abrir ({len(mudou)} arquivos).")
+                atualizar.reabrir(base)
+                return 0
+        except (OSError, ValueError, KeyError) as e:
+            vigia.registrar(base, f"Atualização automática não aplicada: {e}")
     ctk.set_appearance_mode(vigia.ler_json(base / "Programa" / "visual.json", {}).get("tema", "light"))
     raiz = ctk.CTk()
     if (PROGRAMA / "central.ico").exists():
