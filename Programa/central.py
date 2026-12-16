@@ -52,6 +52,7 @@ ORDEM = list(TONS)
 COMPLEMENTAR = "complementar"
 OLHAR_SEFAZ = 300  # segundos entre uma olhada e outra no portal da SEFAZ
 PARADO = 120  # segundos parado esperando a pessoa antes de chamar no celular
+PRESO_ABRINDO, PRESO_LENDO = 480, 1500  # segundos sem leitura completa com o vigia aberto: na primeira (8 min) e depois (25 min; le de 10 em 10)
 PRONTO, CHAMANDO = "tada.wav", "Windows Exclamation.wav"  # sons dos avisos
 ADIANTAR = 15  # minutos antes da liberacao em que o XML principal que falta ja e pedido (pedido do usuario em 12/12/2026)
 ESPERA_CANCELAR = 10 * 60  # segundos: a carga tem que continuar cancelada na leitura seguinte antes de cancelar no GW
@@ -212,6 +213,7 @@ class Central:
         self.zap, self.ensaio, self.j_avisos, self.j_zap, self.alertei, self.copiei = None, None, None, None, 0, None
         self.correio, self.correio_em, self.correio_erro, self.cancelando, self.correio_dia, self.correio_modo = None, 0, "", None, "", ""
         self.encerrar_em = 0
+        self.vigia_desde, self.passo = None, time.time()  # desde quando a Central ve o vigia aberto; ultima volta (para notar o modo de espera)
         self.versao_em, self.versao_nova = time.time(), None  # atualizacao automatica: quando conferiu o pacote, e o que achou
         self.de_verdade = Path(base).resolve() == PROGRAMA.parent.resolve()  # correio/cancelar/encerrar usam a pasta deles: so a Central de verdade chama (os testes usam outra base)
         self.retomar_zap()
@@ -573,6 +575,38 @@ class Central:
         subprocess.Popen([str(python), str(PROGRAMA / "vigia.py"), "--base", str(self.base)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
 
+    def vigia_preso(self):
+        """Vigia aberto, mas sem terminar nenhuma leitura (16/12/2026: preso ao abrir o Edge logo depois do modo de espera, 1h48 sem leituras).
+        Encerra o vigia e o Edge dele; o religar liga de novo 1 minuto depois. Depois do modo de espera, a contagem recomeca."""
+        agora = time.time()
+        if agora - self.passo > 60:
+            self.vigia_desde = None  # a Central ficou parada (modo de espera): o vigia ganha tempo de novo
+        self.passo = agora
+        if not self.de_verdade or not self.vigia_ligado():
+            self.vigia_desde = None
+            return
+        self.vigia_desde = self.vigia_desde or agora
+        try:
+            leu = (self.base / "Programa" / "vigia_agora.json").stat().st_mtime  # apagado quando o vigia abre, gravado a cada leitura
+        except OSError:
+            leu = None
+        parado = agora - max(self.vigia_desde, leu or 0)
+        if parado < (PRESO_LENDO if leu else PRESO_ABRINDO):
+            return
+        self.vigia_desde = agora  # tenta de novo so depois de outro prazo inteiro
+        minutos = round(parado / 60)
+        try:
+            pid = int((self.base / "Programa" / vigia.PID).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pid = None
+        if not pid or not Path(vigia.programa_do_processo(pid)).name.lower().startswith("python"):
+            vigia.registrar(self.base, f"Monitoramento sem leitura há {minutos} minutos, mas não foi possível reiniciá-lo.")
+            self.aviso = "Monitoramento sem leitura. Feche e abra a Central."
+            return
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+        vigia.registrar(self.base, f"Monitoramento sem leitura há {minutos} minutos: a Central encerrou o vigia e liga de novo em 1 minuto.")
+        self.aviso = f"Monitoramento travado: reiniciando ({datetime.now():%H:%M})."
+
     def religar(self):
         """Vigia caiu (internet, janela do navegador fechada): liga de novo 1 minuto depois. 5 vezes em 1 hora = desiste e avisa."""
         agora = time.time()
@@ -784,6 +818,7 @@ class Central:
             self.atualizar()
             self.ver_versao()
             return
+        self.vigia_preso()
         self.religar()
         self.ver_coladas()
         self.ver_portal()

@@ -22,6 +22,7 @@ INICIO = "https://app.fastdeliverytech.com/home"
 CONFIG_PADRAO = {"intervalo_minutos": 10, "contas": ["Empresa A"]}
 TRAVA = "Local\\VigiaDeCargas"
 VERIFICAR, PARAR = "verificar.agora", "parar.agora"  # pedidos da Central de Cargas, em Programa
+PID = "vigia.pid"  # numero do processo do vigia: a Central encerra o vigia preso (16/12/2026)
 
 
 class PrecisaLogin(Exception):
@@ -99,6 +100,21 @@ def ler_json(caminho, padrao):
         return json.loads(caminho.read_text(encoding="utf-8-sig"))
     except (FileNotFoundError, json.JSONDecodeError):
         return padrao
+
+
+def programa_do_processo(pid):
+    """Caminho do executavel do processo, ou '' se ele nao existir mais."""
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.restype, k.CloseHandle.argtypes = ctypes.c_void_p, [ctypes.c_void_p]
+    k.QueryFullProcessImageNameW.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_uint32)]
+    h = k.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf, n = ctypes.create_unicode_buffer(1024), ctypes.c_uint32(1024)
+        return buf.value if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)) else ""
+    finally:
+        k.CloseHandle(h)
 
 
 def gravar(caminho, texto, codificacao="utf-8"):
@@ -902,6 +918,7 @@ def main():
         return 2
     for nome in (PARAR, VERIFICAR, "vigia_agora.json"):  # sobras da vez anterior
         (base / "Programa" / nome).unlink(missing_ok=True)
+    gravar(base / "Programa" / PID, str(os.getpid()))
     # impede o Windows de suspender enquanto o vigia estiver aberto
     ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
     with sync_playwright() as p:
