@@ -53,6 +53,7 @@ ORDEM = list(TONS)
 COMPLEMENTAR = "complementar"
 OLHAR_SEFAZ = 300  # segundos entre uma olhada e outra no portal da SEFAZ
 PARADO = 120  # segundos parado esperando a pessoa antes de chamar no celular
+LEMBRAR, LEMBRETES = 900, 3  # continua parado: chama de novo a cada 15 minutos, ate 3 vezes (16/12/2026: a 0000 esperou o XML 50 minutos com um aviso so)
 PRESO_ABRINDO, PRESO_LENDO = 480, 1500  # segundos sem leitura completa com o vigia aberto: na primeira (8 min) e depois (25 min; le de 10 em 10)
 PRONTO, CHAMANDO = "tada.wav", "Windows Exclamation.wav"  # sons dos avisos
 ADIANTAR = 15  # minutos antes da liberacao em que o XML principal que falta ja e pedido (pedido do usuario em 12/12/2026)
@@ -206,7 +207,7 @@ class Central:
         self.todas, self.auto = {}, False  # auto: a emissao em andamento comecou sozinha
         self.pagina, self.sel, self.cliquei = "cargas", None, 0
         self.sinal_em = 0  # quando dar o proximo sinal de vida
-        self.parado, self.chamei = {}, set()  # o que espera a pessoa e desde quando; o que ja foi para o celular
+        self.parado, self.chamei, self.lembrei = {}, set(), {}  # o que espera a pessoa e desde quando; o que ja foi para o celular; [lembretes, hora do ultimo]
         self.cartoes, self.acoes, self.ordem, self.detalhe = {}, {}, [], ""
         self.codigos, self.abrindo, self.fila_da_vez = {}, None, None  # situacao anterior de cada carga (para piscar a que ficou pronta); cartao que acabou de ser aberto  # cartoes: carga -> (quadro, o que ele mostra)
         self.coladas = []  # cargas coladas no WhatsApp, avisadas pelo whatsapp.py
@@ -564,16 +565,25 @@ class Central:
         saude.Janela(self.j_saude, self.base, self.saude_central)
 
     def chamar_no_celular(self):
-        """Avisa uma vez cada coisa que continua parada por 2 minutos."""
+        """Avisa cada coisa que continua parada por 2 minutos e lembra a cada 15 minutos, ate 3 vezes, enquanto nao se resolve."""
         agora, lista = time.time(), self.precisa()
         self.parado = {k: self.parado.get(k, agora) for k in lista}
         self.chamei &= set(lista) | {k for k in self.chamei if k != "login"}  # o login pode cair de novo
+        self.lembrei = {k: x for k, x in self.lembrei.items() if k in lista}  # resolvido: se voltar, comeca do zero
         cfg = avisos.ler(self.base)
         if not cfg.get("celular") or not cfg.get("canal"):
             return
         for k, frase in lista.items():
-            if k in self.chamei or agora - self.parado[k] < PARADO:
+            if k in self.chamei:
+                vezes, ultimo = self.lembrei.setdefault(k, [0, agora])
+                if vezes < LEMBRETES and agora - ultimo >= LEMBRAR:
+                    self.lembrei[k] = [vezes + 1, agora]
+                    minutos = round((agora - self.parado[k]) / 60)
+                    avisos.celular(self.base, f"Lembrete: {frase}" + (f" Aguardando há {minutos} minutos." if minutos >= 1 else ""), True)
                 continue
+            if agora - self.parado[k] < PARADO:
+                continue
+            self.lembrei[k] = [0, agora]
             self.chamei.add(k)
             if k != "login":
                 n, codigo = k
@@ -1275,6 +1285,7 @@ class Central:
             hora = f", liberação às {vigia.liberada_as(self.base, n):%H:%M}" if codigo == "aguarde" else ""
             # celular na hora, com o botao Abrir notebook (15/12/2026: a 0000 foi resolvida em 1 minuto e o aviso de 2 minutos parado nunca saiu)
             self.chamei.add((n, "baixar"))
+            self.lembrei[n, "baixar"] = [0, time.time()]
             emitir.anotar(self.base, n, celular=[*emissao(self.base, n).get("celular", []), "baixar"])
             avisos.celular(self.base, f"Carga {n}: " + ("XML da nota principal pendente" if falta else "XMLs pendentes") + (f". Liberação às {vigia.liberada_as(self.base, n):%H:%M}" if codigo == "aguarde" else "") + ". Baixe no Meu Danfe.", True)
             linhas.append(f"Carga {n} ({c['Placa']}): " + (f"XML da nota {int(chaves[0][25:34])}" if len(chaves) == 1 else f"{len(chaves)} XMLs") + hora)
