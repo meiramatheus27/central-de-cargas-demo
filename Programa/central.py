@@ -817,8 +817,8 @@ class Central:
                     emitir.anotar(self.base, numero, zap="fila")
                 fora = f" {len(e['fora'])} notas de outro CNPJ não foram incluídas." if e.get("fora") else ""
                 self.aviso = f"Carga {numero}: CT-e {e.get('cte', '')} e MDF-e autorizados. " + (e.get("aviso") or ("Enviando os PDFs ao WhatsApp." if zap.ligado(self.base) else "PDFs salvos.")) + fora
-                if auto or not na_frente():
-                    self.avisar("Carga emitida", self.aviso, PRONTO, f"Carga {numero}: CT-e e MDF-e autorizados" + (f". Atenção: {avisos.motivo(e['aviso'])}." if e.get("aviso") else "."))
+                if auto or not na_frente():  # so o celular, sem som nem aviso do Windows (pedido do usuario em 16/12/2026)
+                    avisos.celular(self.base, f"Carga {numero}: CT-e e MDF-e autorizados" + (f". Atenção: {avisos.motivo(e['aviso'])}." if e.get("aviso") else "."))
                 if auto and not e.get("aviso"):
                     janela.janela.destroy()
                 for n in self.esperando():  # a SEFAZ respondeu: as outras podem ir
