@@ -4,7 +4,7 @@ Entre 13/12 e 18/12/2026 o notebook entrou em suspensao por bateria fraca 4 veze
 a Central parou junto (ate 5 horas). Aqui so se le o estado do Windows; quem avisa e a Central (central.precisa)."""
 import ctypes
 
-FORA, POUCA = 10 * 60, 20  # segundos fora da tomada antes de avisar; porcentagem da bateria que e aviso a parte
+POUCA = 10  # porcentagem da bateria, fora da tomada, que vira aviso (18/12/2026: o usuario nao quer aviso so por estar fora da tomada)
 
 
 class _Status(ctypes.Structure):
@@ -26,21 +26,13 @@ def estado():
 
 
 class Vigia:
-    """Guarda desde quando o notebook esta fora da tomada e diz o que avisar: {chave: frase}."""
+    """Diz o que avisar: {chave: frase}. So a bateria em POUCA% ou menos, fora da tomada."""
 
     def __init__(self, ler=estado):
-        self.ler, self.desde = ler, None
+        self.ler = ler
 
-    def avisos(self, agora):
+    def avisos(self, agora=None):
         na_tomada, pct = self.ler()
-        if na_tomada is not False:
-            self.desde = None
+        if na_tomada is not False or pct is None or pct > POUCA:
             return {}
-        self.desde = self.desde or agora
-        bateria = f" (bateria em {pct}%)" if pct is not None else ""
-        r = {}
-        if agora - self.desde >= FORA:
-            r["tomada"] = f"Notebook fora da tomada{bateria}. A Central para quando a bateria acabar."
-        if pct is not None and pct <= POUCA:
-            r["bateria"] = f"Bateria do notebook em {pct}%. Ligue o carregador: a Central vai parar."
-        return r
+        return {"bateria": f"Bateria do notebook em {pct}%. Ligue o carregador: a Central vai parar."}
