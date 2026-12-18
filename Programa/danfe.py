@@ -86,7 +86,7 @@ class Baixados:
 
 
 class Janela:
-    def __init__(self, raiz, faltantes, baixados, copiar=None, ao_terminar=lambda: True, fechar=None, espera=2500):
+    def __init__(self, raiz, faltantes, baixados, copiar=None, ao_terminar=lambda: True, fechar=None, espera=2500, minimizar=True):
         self.raiz, self.fila, self.baixados, self.ao_terminar = raiz, list(faltantes), baixados, ao_terminar
         self.fechar_site, self.espera = fechar or fechar_site, espera
         raiz.protocol("WM_DELETE_WINDOW", self.sair)
@@ -112,6 +112,13 @@ class Janela:
         for b in self.botoes:
             b.pack(side="left", padx=(0, 8))
         self.verificar()
+        if minimizar:  # sai da frente do site: a chave ja esta copiada (pedido do usuario em 18/12/2026, a janela cobria o campo e o botao de baixar)
+            raiz.after(1000, self.minimizar)
+
+    def minimizar(self):
+        if self.raiz.winfo_exists() and not self.terminou:
+            self.raiz.attributes("-topmost", False)
+            self.raiz.iconify()
 
     def sair(self):
         """Fechar a janela tambem fecha o Edge do Meu Danfe."""
