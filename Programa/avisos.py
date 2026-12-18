@@ -5,6 +5,7 @@ import json
 import re
 import secrets
 import threading
+import time
 import urllib.request
 from datetime import date, datetime
 
@@ -17,6 +18,7 @@ import visual as v
 SERVIDOR = "https://ntfy.sh"
 RENOVAR, SILENCIO = 15 * 60, 40  # de quanto em quanto tempo a Central da sinal de vida (s); minutos sem sinal ate o celular avisar
 RESUMO = "23:59"
+REENVIAR = (60, 120, 300, 600)  # segundos de espera entre as tentativas de um aviso que nao saiu
 ANTES, ABERTO, SEM_COPIA = 30, 5, 3  # dias antes do vencimento do certificado; dias com o MDF-e aberto; dias sem a copia de seguranca externa
 
 
@@ -91,19 +93,25 @@ ACESSO = "https://remotedesktop.google.com/access"
 # Botao Pausar emissoes (15/12/2026): o celular manda "pausar" num canal irmao, que a Central le a cada minuto (comandos).
 # So pausa: quem souber o nome do canal nao consegue emitir nem retomar nada. Retomar e na Central.
 PAUSAR = "pausar"
+# Botao Emitir sem o XML (18/12/2026, pedido do usuario): o mesmo que "Emitir assim mesmo" na Central, para a carga que espera o XML da maior nota
+# e ja tem algum XML. Manda "emitir <carga>" no canal irmao; a Central so aceita para carga nessa situacao e emite pela emissao automatica
+# (pausa, SEFAZ e caminhao com cancelamento pendente continuam segurando). Quem souber o nome do canal tambem poderia apertar: o usuario aceitou.
+EMITIR = "emitir"
 
 
 def canal_comando(canal):
     return f"{canal}-comando"
 
 
-def mandar(canal, texto, urgente=False, pausar=False):
+def mandar(canal, texto, urgente=False, pausar=False, emitir=None):
     """urgente: mostra o sinal de atencao e o botao Abrir notebook. So para o que depende da pessoa.
     Prioridade normal (16/12/2026, pedido do usuario): no celular dele as de prioridade alta chegam ao ntfy mas nao aparecem.
     pausar: poe o botao Pausar emissoes. Vai em JSON para os acentos dos botoes chegarem certos."""
     acoes = [{"action": "view", "label": "Abrir notebook", "url": ACESSO, "clear": True}] if urgente else []
     if pausar:
         acoes.append({"action": "http", "label": "Pausar emissões", "url": f"{SERVIDOR}/{canal_comando(canal)}", "method": "POST", "body": PAUSAR, "clear": True})
+    if emitir:
+        acoes.append({"action": "http", "label": "Emitir sem o XML", "url": f"{SERVIDOR}/{canal_comando(canal)}", "method": "POST", "body": f"{EMITIR} {emitir}", "clear": True})
     dados = {"topic": canal, "title": "Central de Cargas", "message": texto, **({"tags": ["warning"]} if urgente else {}), **({"actions": acoes} if acoes else {})}
     pedido = urllib.request.Request(SERVIDOR, data=json.dumps(dados, ensure_ascii=False).encode("utf-8"), headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"})
     urllib.request.urlopen(pedido, timeout=20).read()
@@ -134,7 +142,7 @@ def hora(t):
         return None
 
 
-def celular(base, texto, urgente=False, pausar=None):
+def celular(base, texto, urgente=False, pausar=None, emitir=None):
     """Manda sem travar a tela. Se falhar, o aviso do Windows ja foi dado. pausar=None: o botao Pausar vai se as emissoes nao estiverem pausadas."""
     c = ler(base)
     if not c.get("celular") or not c.get("canal"):
@@ -143,10 +151,17 @@ def celular(base, texto, urgente=False, pausar=None):
         pausar = not vigia.ler_json(base / "Programa" / "vigia.json", {}).get("pausada")
 
     def trabalho():
-        try:
-            mandar(c["canal"], texto, urgente, pausar)
-        except Exception:
-            vigia.registrar(base, "Não consegui mandar o aviso para o celular.")
+        # 17/12/2026: logo depois de o notebook voltar do modo de espera a internet ainda nao estava pronta e 2 avisos se perderam.
+        # Tenta de novo 1, 2, 5 e 10 minutos depois; o atrasado leva a hora em que aconteceu.
+        feito = datetime.now()
+        for espera in (0,) + REENVIAR:
+            time.sleep(espera)
+            try:
+                mandar(c["canal"], texto if espera == 0 else f"{texto} (aviso das {feito:%H:%M})", urgente, pausar, **({"emitir": emitir} if emitir else {}))
+                return
+            except Exception:
+                pass
+        vigia.registrar(base, "Não consegui mandar o aviso para o celular.")
 
     threading.Thread(target=trabalho, daemon=True).start()
 

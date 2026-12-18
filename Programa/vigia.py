@@ -841,6 +841,8 @@ def fotografar(principal, base, conta):
 
 
 falharam = []  # contas que a ultima rodada nao conseguiu consultar
+seguidas_conta = {}  # conta -> rodadas seguidas sem conseguir consultar
+RECARREGAR = 3  # falhas seguidas da mesma conta antes de recarregar a pagina dela
 
 
 def rodada(paginas, base, esperando=()):
@@ -863,6 +865,18 @@ def rodada(paginas, base, esperando=()):
             registrar(base, f"{conta}: não consegui consultar ({str(e).splitlines()[0]}).")
             falharam.append(conta)
             fotografar(pagina, base, conta)
+            # 12/12/2026: a Empresa A ficou 4h20 com "a lista tem 10 cargas e nenhuma apareceu", porque cada rodada so clicava em Atualizar
+            # na mesma aba da Torre. Agora a proxima entra de novo pelo menu, e da 3a falha seguida em diante a pagina e recarregada.
+            entrou_em.pop(pagina, None)
+            seguidas_conta[conta] = seguidas_conta.get(conta, 0) + 1
+            if seguidas_conta[conta] >= RECARREGAR:
+                try:
+                    pagina.goto(INICIO, wait_until="domcontentloaded", timeout=60000)
+                    registrar(base, f"{conta}: página do Fast Delivery recarregada depois de {seguidas_conta[conta]} falhas seguidas.")
+                except Exception:
+                    pass
+        else:
+            seguidas_conta.pop(conta, None)
     arq = base / "Programa" / "estado.json"
     estado = ler_json(arq, {})
 

@@ -33,6 +33,7 @@ import conversa
 import dacte
 import danfe
 import emitir
+import energia
 import frota
 import gw
 import historico
@@ -55,6 +56,7 @@ COMPLEMENTAR = "complementar"
 OLHAR_SEFAZ = 300  # segundos entre uma olhada e outra no portal da SEFAZ
 PARADO = 120  # segundos parado esperando a pessoa antes de chamar no celular
 LEMBRAR, LEMBRETES = 900, 3  # continua parado: chama de novo a cada 15 minutos, ate 3 vezes (16/12/2026: a 0000 esperou o XML 50 minutos com um aviso so)
+FALHA_REINICIAR, FALHA_AVISAR = 1800, 3600  # segundos com uma conta do Fast Delivery falhando: reinicia o monitoramento; avisa no celular
 PRESO_ABRINDO, PRESO_LENDO = 480, 1500  # segundos sem leitura completa com o vigia aberto: na primeira (8 min) e depois (25 min; le de 10 em 10)
 PRONTO, CHAMANDO = "tada.wav", "Windows Exclamation.wav"  # sons dos avisos
 ADIANTAR = 15  # minutos antes da liberacao em que o XML principal que falta ja e pedido (pedido do usuario em 12/12/2026)
@@ -110,6 +112,42 @@ def na_frente():
     return dono.value == os.getpid()
 
 
+_xmls = {}  # (arquivo, hora da gravacao) -> o que o gw.do_xml leu: a lista e refeita a cada poucos segundos
+
+
+def ler_xml(pasta, chave):
+    x = pasta / f"{chave}.xml"
+    try:
+        chave_cache = (str(x), x.stat().st_mtime)
+    except OSError:
+        return {}
+    if chave_cache not in _xmls:
+        _xmls[chave_cache] = gw.do_xml(pasta, chave)
+    return _xmls[chave_cache]
+
+
+MARGEM = Decimal("1.25")  # o valor da nota (vNF) pode ser menor que a soma dos produtos (desconto): folga para as notas sem XML
+
+
+def produto_garantido(base, c, notas, faltam):
+    """O XML da maior nota falta, mas os que chegaram ja decidem o produto principal (pedido do usuario em 18/12/2026):
+    o produto que lidera passa o segundo por mais do que todas as notas sem XML juntas (com folga), entao nenhum XML que chegue depois muda o resultado.
+    Assim a emissao sozinha nao espera o XML da maior, e o CT-e sai com o mesmo produto que sairia com todos os XMLs."""
+    pasta = base / c["Empresa"] / c["Placa"] / f"Carga {c['Carga']}"
+    soma, sem = {}, Decimal(0)
+    for n in notas:
+        x = {} if n["chave"] in faltam else ler_xml(pasta, n["chave"])
+        if not x.get("itens"):
+            sem += Decimal(n["valor"])
+            continue
+        for i in [i for i in x["itens"] if i["cfop"][1:] not in gw.VASILHAME] or x["itens"]:
+            soma[i["nome"], i["ncm"]] = soma.get((i["nome"], i["ncm"]), 0) + i["valor"]
+    if not soma:
+        return False
+    lider, segundo = (sorted(soma.values(), reverse=True) + [0])[:2]
+    return lider - segundo > sem * MARGEM
+
+
 def situacao(c, base, feitas, agora=None, limite=None):
     """(codigo, texto, chave da nota a baixar ou None) de uma carga do resumo."""
     numero = str(c["Carga"])
@@ -128,7 +166,8 @@ def situacao(c, base, feitas, agora=None, limite=None):
     # com a pessoa clicando basta um XML. Sozinha, so com o da maior nota: e dela que sai o produto (pedido do usuario em 10/12/2026)
     faltam = {n["chave"] for n in notas} & set(c.get("Faltam") or [])
     maior = notas[0]["chave"]
-    falta = maior if len(faltam) == len(notas) or limite is not None and maior in faltam else None
+    # sem_maior: a pessoa mandou emitir sem o XML da maior pelo celular (botao Emitir sem o XML, 18/12/2026)
+    falta = maior if len(faltam) == len(notas) or limite is not None and maior in faltam and not e.get("sem_maior") and not produto_garantido(base, c, notas, faltam) else None
     pedido = f"XML da nota {notas[0]['numero']} pendente" if falta else ""
     if c["Frete"] == "VERIFICAR":
         return "frete", vigia.sem_frete(c)[0] or "Frete a verificar", falta
@@ -217,9 +256,11 @@ class Central:
         self.correio, self.correio_em, self.correio_erro, self.cancelando, self.correio_dia, self.correio_modo = None, 0, "", None, "", ""
         self.encerrar_em = 0
         self.de_novo = False  # pediram outra conferencia enquanto uma rodava (ex.: carga seca marcada)
+        self.falha_desde, self.reiniciei_falha = None, 0  # desde quando alguma conta do Fast Delivery so falha; quando o monitoramento foi reiniciado por isso
         self.vigia_desde, self.passo = None, time.time()  # desde quando a Central ve o vigia aberto; ultima volta (para notar o modo de espera)
         self.versao_em, self.versao_nova = time.time(), None  # atualizacao automatica: quando conferiu o pacote, e o que achou
         self.de_verdade = Path(base).resolve() == PROGRAMA.parent.resolve()  # correio/cancelar/encerrar usam a pasta deles: so a Central de verdade chama (os testes usam outra base)
+        self.energia, self.olhar_energia = energia.Vigia(), self.de_verdade  # tomada e bateria do notebook (os testes ligam o olhar_energia)
         self.retomar_zap()
         self.caiu, self.religadas = None, []  # quando o vigia caiu e quando foi religado
         self.desde, self.outro, self.bati = time.time(), None, 0  # Central ligada em outro computador (computador.py)
@@ -425,8 +466,12 @@ class Central:
     def precisa(self):
         """{chave: frase} do que esta parado esperando a pessoa e nao tem outro aviso no celular."""
         r, auto = {}, limite_xml(self.base) is not None
+        if self.falha_desde and time.time() - self.falha_desde >= FALHA_AVISAR and self.vigia_ligado():
+            r["leitura"] = f"Fast Delivery sem leitura em uma das contas desde {datetime.fromtimestamp(self.falha_desde):%H:%M}. Novas cargas podem não aparecer."
         if self.vigia_ligado() and vigia.ler_json(self.base / "Programa" / "vigia_agora.json", {}).get("login"):
             r["login"] = "Login necessário no Fast Delivery. Novas cargas não serão exibidas até o acesso."
+        if self.olhar_energia:  # 13/12 a 18/12/2026: o notebook dormiu 4 vezes por bateria fraca e a Central parou junto
+            r.update(self.energia.avisos(time.time()))
         for n, (c, (codigo, _, falta)) in self.todas.items():
             if self.gw is not None and self.gw[0] == n:
                 continue
@@ -524,6 +569,8 @@ class Central:
             return
         ultimo = max(t for t, _, _ in novos)
         avisos.guardar(self.base, comando_em=ultimo, comando_ids=[i for t, i, _ in lidos if t == ultimo])
+        for n in dict.fromkeys(texto.split()[1] for _, _, texto in novos if len(texto.split()) == 2 and texto.split()[0] == avisos.EMITIR):
+            self.emitir_sem_maior(n)
         if not any(texto == avisos.PAUSAR for _, _, texto in novos):
             return
         if pausada(self.base):
@@ -533,6 +580,21 @@ class Central:
         self.aviso = f"Emissões pausadas pelo celular às {datetime.now():%H:%M}." + (" A emissão em andamento será concluída." if self.gw is not None else "")
         vigia.avisar("Emissões pausadas", "Pausa solicitada pelo celular. Para retomar, clique em Retomar emissões.", CHAMANDO)
         avisos.celular(self.base, "Emissões pausadas." + (" A emissão em andamento será concluída." if self.gw is not None else "") + " Para retomar, use Retomar emissões na Central.", pausar=False)
+
+    def emitir_sem_maior(self, n):
+        """Botao Emitir sem o XML do celular: libera a carga para a emissao automatica sem o XML da maior nota.
+        So vale para carga esperando esse XML e com algum XML; o resto (pausa, SEFAZ, cancelamento pendente) continua segurando."""
+        if not self.sem_maior_possivel(n):
+            ja = n in self.todas and self.todas[n][1][0] in ("feita", "pronta", "parada")
+            vigia.registrar(self.base, f"Carga {n}: pedido do celular para emitir sem o XML da nota principal não aceito.")
+            avisos.celular(self.base, f"Carga {n}: " + ("emissão já iniciada ou concluída." if ja else "não é possível emitir sem nenhum XML. Baixe no Meu Danfe."), pausar=False)
+            return
+        emitir.anotar(self.base, n, sem_maior=datetime.now().isoformat(timespec="seconds"))
+        vigia.registrar(self.base, f"Carga {n}: liberada pelo celular para emitir sem o XML da nota principal.")
+        self.aviso = f"Carga {n}: liberada pelo celular sem o XML da nota principal."
+        self.atualizar()
+        espera = " Emissões pausadas: retome na Central." if pausada(self.base) else ""
+        avisos.celular(self.base, f"Carga {n}: liberada sem o XML da nota principal. A emissão começa em seguida.{espera}", pausar=False)
 
     def saude_central(self):
         """Linhas da janela Saude que so a Central sabe: [(nome, situacao, tom)]."""
@@ -569,7 +631,7 @@ class Central:
         """Avisa cada coisa que continua parada por 2 minutos e lembra a cada 15 minutos, ate 3 vezes, enquanto nao se resolve."""
         agora, lista = time.time(), self.precisa()
         self.parado = {k: self.parado.get(k, agora) for k in lista}
-        self.chamei &= set(lista) | {k for k in self.chamei if k != "login"}  # o login pode cair de novo
+        self.chamei &= set(lista) | {k for k in self.chamei if isinstance(k, tuple)}  # login, tomada, bateria: podem voltar
         self.lembrei = {k: x for k, x in self.lembrei.items() if k in lista}  # resolvido: se voltar, comeca do zero
         cfg = avisos.ler(self.base)
         if not cfg.get("celular") or not cfg.get("canal"):
@@ -580,18 +642,34 @@ class Central:
                 if vezes < LEMBRETES and agora - ultimo >= LEMBRAR:
                     self.lembrei[k] = [vezes + 1, agora]
                     minutos = round((agora - self.parado[k]) / 60)
-                    avisos.celular(self.base, f"Lembrete: {frase}" + (f" Aguardando há {minutos} minutos." if minutos >= 1 else ""), True)
+                    avisos.celular(self.base, f"Lembrete: {frase}" + (f" Aguardando há {minutos} minutos." if minutos >= 1 else ""), True, **self.botao_emitir(k))
                 continue
             if agora - self.parado[k] < PARADO:
                 continue
             self.lembrei[k] = [0, agora]
             self.chamei.add(k)
-            if k != "login":
+            if isinstance(k, tuple):  # de uma carga: (numero, codigo)
                 n, codigo = k
                 if codigo in emissao(self.base, n).get("celular", []):
                     continue  # ja avisei antes de a Central fechar
                 emitir.anotar(self.base, n, celular=[*emissao(self.base, n).get("celular", []), codigo])
-            avisos.celular(self.base, frase, True)
+            avisos.celular(self.base, frase, True, **self.botao_emitir(k))
+
+    def sem_maior_possivel(self, n):
+        """A carga espera so o XML da maior nota e ja tem algum XML: da para emitir sem ele (como o Emitir assim mesmo da Central)."""
+        if n not in self.todas:
+            return False
+        c, (codigo, _, falta) = self.todas[n]
+        if not falta or codigo not in ("baixar", "aguarde"):
+            return False
+        notas = notas_principais(self.base, n)
+        faltam = {x["chave"] for x in notas} & set(c.get("Faltam") or [])
+        return len(faltam) < len(notas) and (limite_xml(self.base) is None or len(faltam) <= limite_xml(self.base))
+
+    def botao_emitir(self, k):
+        """{'emitir': carga} para o aviso do celular levar o botao Emitir sem o XML, ou {}. k: numero ou (numero, codigo)."""
+        n = k[0] if isinstance(k, tuple) and k[1] == "baixar" else k if isinstance(k, str) and k.isdigit() else None
+        return {"emitir": n} if n and limite_xml(self.base) is not None and self.sem_maior_possivel(n) else {}
 
     # ---------------------------------------------------------- vigia
     def _ligar_vigia(self):
@@ -604,7 +682,7 @@ class Central:
         Encerra o vigia e o Edge dele; o religar liga de novo 1 minuto depois. Depois do modo de espera, a contagem recomeca."""
         agora = time.time()
         if agora - self.passo > 60:
-            self.vigia_desde = None  # a Central ficou parada (modo de espera): o vigia ganha tempo de novo
+            self.vigia_desde = self.falha_desde = None  # a Central ficou parada (modo de espera): o vigia ganha tempo de novo
         self.passo = agora
         if not self.de_verdade or not self.vigia_ligado():
             self.vigia_desde = None
@@ -614,9 +692,19 @@ class Central:
             leu = (self.base / "Programa" / "vigia_agora.json").stat().st_mtime  # apagado quando o vigia abre, gravado a cada leitura
         except OSError:
             leu = None
+        # 12/12/2026: a Empresa A falhou 4h20 seguidas enquanto a Empresa B lia (as leituras continuavam, entao nao contava como preso)
+        if leu:
+            if vigia.ler_json(self.base / "Programa" / "vigia_agora.json", {}).get("falhou"):
+                self.falha_desde = self.falha_desde or agora
+            else:
+                self.falha_desde = None
+        falhando = self.falha_desde and agora - self.falha_desde >= FALHA_REINICIAR and agora - self.reiniciei_falha >= FALHA_REINICIAR
         parado = agora - max(self.vigia_desde, leu or 0)
-        if parado < (PRESO_LENDO if leu else PRESO_ABRINDO):
+        if parado < (PRESO_LENDO if leu else PRESO_ABRINDO) and not falhando:
             return
+        if falhando:
+            self.reiniciei_falha = agora
+            parado = agora - self.falha_desde
         self.vigia_desde = agora  # tenta de novo so depois de outro prazo inteiro
         minutos = round(parado / 60)
         try:
@@ -628,7 +716,8 @@ class Central:
             self.aviso = "Monitoramento sem leitura. Feche e abra a Central."
             return
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
-        vigia.registrar(self.base, f"Monitoramento sem leitura há {minutos} minutos: a Central encerrou o vigia e liga de novo em 1 minuto.")
+        oque = "Fast Delivery com falha de leitura" if falhando else "Monitoramento sem leitura"
+        vigia.registrar(self.base, f"{oque} há {minutos} minutos: a Central encerrou o vigia e liga de novo em 1 minuto.")
         self.aviso = f"Monitoramento travado: reiniciando ({datetime.now():%H:%M})."
 
     def religar(self):
@@ -1315,7 +1404,7 @@ class Central:
             self.chamei.add((n, "baixar"))
             self.lembrei[n, "baixar"] = [0, time.time()]
             emitir.anotar(self.base, n, celular=[*emissao(self.base, n).get("celular", []), "baixar"])
-            avisos.celular(self.base, f"Carga {n}: " + ("XML da nota principal pendente" if falta else "XMLs pendentes") + (f". Liberação às {vigia.liberada_as(self.base, n):%H:%M}" if codigo == "aguarde" else "") + ". Baixe no Meu Danfe.", True)
+            avisos.celular(self.base, f"Carga {n}: " + ("XML da nota principal pendente" if falta else "XMLs pendentes") + (f". Liberação às {vigia.liberada_as(self.base, n):%H:%M}" if codigo == "aguarde" else "") + ". Baixe no Meu Danfe.", True, **self.botao_emitir(n))
             linhas.append(f"Carga {n} ({c['Placa']}): " + (f"XML da nota {int(chaves[0][25:34])}" if len(chaves) == 1 else f"{len(chaves)} XMLs") + hora)
             itens += [(n, c["Placa"], k) for k in chaves]
         if not itens:
@@ -1708,7 +1797,7 @@ class Central:
         liga.pack()
         if cfg.get("emissao_automatica"):
             liga.select()
-        campo = self.e_auto = ctk.CTkEntry(v.ajuste(q, "Limite de XMLs pendentes", "O XML da nota de maior valor é sempre obrigatório.", 290), width=64, height=34, justify="center", font=v.fonte(14), fg_color=v.CAMPO, border_color=v.BORDA, text_color=v.TEXTO, border_width=1)
+        campo = self.e_auto = ctk.CTkEntry(v.ajuste(q, "Limite de XMLs pendentes", "O XML da nota de maior valor é obrigatório quando define o produto.", 290), width=64, height=34, justify="center", font=v.fonte(14), fg_color=v.CAMPO, border_color=v.BORDA, text_color=v.TEXTO, border_width=1)
         campo.insert(0, str(cfg.get("max_xml_faltando", FALTAR)))
         campo.pack()
         erro = v.texto(j, "", 12, cor=v.TONS["vermelho"][1])
