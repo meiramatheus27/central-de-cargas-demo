@@ -30,6 +30,7 @@ import cofre
 import complementar
 import computador
 import conversa
+import dacte
 import danfe
 import emitir
 import frota
@@ -853,6 +854,7 @@ class Central:
         self.tentar_sefaz()
         self.sozinha()
         self.ver_zap()
+        self.ver_dacte()
         self.ver_cancelamento()
         self.ver_correio()
         self.chamar_no_celular()
@@ -1028,6 +1030,32 @@ class Central:
             emitir.anotar(self.base, n, zap="enviando")
             self.zap = (n, self.rodar_zap("enviar", n))
             return
+
+    def ver_dacte(self):
+        """Confere o PDF do CT-e (e do MDF-e) de cada carga emitida pelo programa nas ultimas 24 horas, uma vez so (pedido do usuario em 18/12/2026).
+        So le: divergencia vira aviso, linha no diario ("dacte") e cartao vermelho. Nada e corrigido no GW."""
+        limite = (datetime.now() - timedelta(hours=24)).isoformat(timespec="seconds")
+        for n in list(self.todas):
+            e = emissao(self.base, n)
+            if e.get("etapa") != "pronto" or "dacte" in e or (e.get("mdfe_em") or e.get("cte_em") or "") < limite:
+                continue
+            try:
+                r = dacte.conferir(self.base, n)
+            except Exception as erro:  # nunca derruba a Central
+                r = {"ok": False, "erros": [["leitura", f"conferência do CT-e falhou ({type(erro).__name__})"]], "mdfe": False}
+            if r is None:  # ainda sem PDF ou sem os dados da carga: tenta na proxima volta
+                continue
+            emitir.anotar(self.base, n, dacte={"em": datetime.now().isoformat(timespec="seconds"), **r})
+            if r["ok"]:
+                vigia.registrar(self.base, f"Carga {n}: CT-e {e.get('cte', '')} conferido pelo PDF.")
+                continue
+            if not dacte.divergente(r):  # PDF que nao deu para ler: nao chama a pessoa
+                vigia.registrar(self.base, f"Carga {n}: conferência do CT-e {e.get('cte', '')} não realizada: " + " | ".join(t for _, t in r["erros"]))
+                continue
+            texto = dacte.texto_windows(n, r["erros"])
+            vigia.registrar(self.base, f"DIVERGÊNCIA no CT-e {e.get('cte', '')}, carga {n}: " + " | ".join(t for _, t in r["erros"]))
+            self.aviso = f"Carga {n}: divergência no CT-e {e.get('cte', '')}. Clique na carga para ver."
+            self.avisar("Divergência no CT-e", texto, CHAMANDO, dacte.frase_celular(n, r["erros"]))
 
     def ver_correio(self):
         """CT-e de carga cancelada depois de emitida, ja cancelado no GW: PDF e e-mail ao cliente pelo Outlook da empresa (pedido do usuario em 15/12/2026)."""
@@ -1460,6 +1488,8 @@ class Central:
             rotulo, tom = "Confirmar emissão", "amarelo"
         elif codigo == "feita" and n in self.desfazer:
             rotulo, tom = "Cancelada no Fast Delivery", "vermelho"
+        elif codigo == "feita" and dacte.divergente(emissao(self.base, n).get("dacte")):
+            rotulo, tom = "Divergência no CT-e", "vermelho"  # conferencia do PDF (dacte.py)
         frete = "a verificar" if c["Frete"] == "VERIFICAR" else "R$ " + f"{Decimal(c['Frete'].replace(',', '.')):,.2f}".translate(str.maketrans(",.", ".,"))
         notas = "" if codigo == "feita" else f"{c['Total']} notas   •   "
         dados = (c["Placa"], c["Motorista"], f"Carga {n}   •   {notas}Frete {frete}{' (carga seca)' if c.get('Seca') else ''}   •   {c['Empresa']}")
@@ -1488,6 +1518,9 @@ class Central:
             tempo = historico.linha_do_tempo(historico.momentos(self.base, c, e), e.get("sefaz_desde", ""))
         if tempo:
             avisos.append(tempo)
+        if codigo == "feita" and e.get("dacte") and not e["dacte"].get("ok", True):
+            avisos.append(("Divergência no CT-e: " if dacte.divergente(e["dacte"]) else "Conferência automática do CT-e não realizada: ")
+                          + "; ".join(t for _, t in e["dacte"].get("erros", [])) + ". Nada foi alterado no GW.")
         if presa:
             avisos.append(f"A carga {presa} deste caminhão foi cancelada após a emissão. Confirme o cancelamento dos documentos para liberar esta carga.")
         if tardia:
