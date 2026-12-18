@@ -1776,8 +1776,7 @@ class Central:
             return
         if self.vigia_ligado():
             (self.base / "Programa" / vigia.PARAR).touch()
-        if not self.outro:
-            computador.sair(self.base)  # o outro computador ja pode assumir
+        computador.sair(self.base, self.desde, apagar=not self.outro)  # o outro computador ja pode assumir; a Saude dele ve esta como fechada
         self.raiz.destroy()
 
 

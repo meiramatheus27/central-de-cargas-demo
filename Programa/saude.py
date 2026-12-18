@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta
 import customtkinter as ctk
 
 import avisos
+import computador
 import limpeza
 import vigia
 import visual as v
@@ -15,6 +16,7 @@ import zap
 CONTAS = ("Empresa A", "Empresa B")
 LEITURA_VELHA = 25  # minutos sem leitura de uma conta: amarelo (a leitura e a cada 10)
 DISCO_POUCO = 5  # GB livres
+SEM_SINAL = 3  # dias sem sinal do outro computador: amarelo
 
 
 def quando_log(dia, mes, hora, agora):
@@ -43,6 +45,40 @@ def hora_ou_dia(t, agora):
     return f"{t:%H:%M}" if t.date() == agora.date() else f"{t:%d/%m %H:%M}"
 
 
+def outro_computador(base, agora=None):
+    """[(nome, situacao, tom)] da Central de outro computador (18/12/2026): estado, ultimo sinal e versao comparada com a daqui."""
+    agora = agora or datetime.now()
+    lista = computador.outros(base)
+    if lista is None:
+        return [("Outro computador", "Sem cópia externa", "cinza")]
+    if not lista:
+        return [("Outro computador", "Nenhum", "cinza")]
+    aqui, hora_aqui = computador.versao(base)
+    saida = []
+    for x in lista:
+        ultimo = max(x["sinal"], x["em"])
+        t, viva = datetime.fromtimestamp(ultimo), agora.timestamp() - ultimo < computador.VALE
+        dias = (agora - t).days
+        if viva:
+            estado = f"{'Em espera' if x.get('estado') == 'espera' and agora.timestamp() - x['em'] < computador.VALE else 'Ativa'}, sinal às {t:%H:%M}"
+        elif dias >= SEM_SINAL:
+            estado = f"Sem sinal há {dias} dias"
+        elif x.get("estado") == "fechada":
+            estado = f"Fechada em {hora_ou_dia(t, agora)}"
+        else:
+            estado = f"Sem sinal desde {hora_ou_dia(t, agora)}"
+        if not x.get("versao"):
+            versao, igual = "Versão desconhecida", False  # programa de antes desta linha: ainda sem a atualizacao automatica, ou ainda por atualizar
+        elif x["versao"] == aqui:
+            versao, igual = "Mesma versão", True
+        else:
+            versao, igual = ("Programa mais novo" if float(x.get("versao_hora") or 0) > hora_aqui + 2 else "Programa mais antigo"), False
+        tom = "amarelo" if not igual or dias >= SEM_SINAL else "verde" if viva else "cinza"
+        nome = "Outro computador" if len(lista) == 1 else f"Computador {x['pc']}"
+        saida.append((nome, f"{x['pc']}  •  {estado}  •  {versao}", tom))
+    return saida
+
+
 def itens(base, agora=None):
     """[(nome, situacao, tom)] do que sai dos arquivos."""
     agora, saida, prog = agora or datetime.now(), [], base / "Programa"
@@ -55,6 +91,7 @@ def itens(base, agora=None):
         else:
             saida.append((f"Fast Delivery: {conta}", "Sem leitura", "cinza"))
 
+    saida += outro_computador(base, agora)
     cfg = avisos.ler(base)
     saida.append(("Notificações no celular", "Ativadas" if cfg.get("celular") and cfg.get("canal") else "Desativadas", "verde" if cfg.get("celular") else "amarelo"))
     saida.append(("WhatsApp automático", "Ativado" if zap.ligado(base) else "Desativado", "verde" if zap.ligado(base) else "cinza"))
