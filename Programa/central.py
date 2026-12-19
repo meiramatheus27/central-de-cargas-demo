@@ -55,6 +55,7 @@ ORDEM = list(TONS)
 COMPLEMENTAR = "complementar"
 OLHAR_SEFAZ = 300  # segundos entre uma olhada e outra no portal da SEFAZ
 PARADO = 120  # segundos parado esperando a pessoa antes de chamar no celular
+RETOMAR = 2  # minutos ate a Central continuar sozinha a emissao interrompida sem motivo conhecido depois do CT-e (uma vez so)
 LEMBRAR, LEMBRETES = 900, 3  # continua parado: chama de novo a cada 15 minutos, ate 3 vezes (16/12/2026: a 0000 esperou o XML 50 minutos com um aviso so)
 FALHA_REINICIAR, FALHA_AVISAR = 1800, 3600  # segundos com uma conta do Fast Delivery falhando: reinicia o monitoramento; avisa no celular
 PRESO_ABRINDO, PRESO_LENDO = 480, 1500  # segundos sem leitura completa com o vigia aberto: na primeira (8 min) e depois (25 min; le de 10 em 10)
@@ -895,12 +896,20 @@ class Central:
             codigo = janela.returncode
             self.gw, self.auto = None, False
             e = emissao(self.base, numero)
+            retomar = False
             if auto and e.get("etapa") != "pronto" and not e.get("aviso"):
-                e = emitir.anotar(self.base, numero, aviso="emissão interrompida inesperadamente. Verifique no GW o que já foi concluído")
+                if e.get("cte") and not e.get("retomada"):  # CT-e autorizado: tenta de novo sozinha, uma vez (18/12/2026: a 0000 parou no CIOT e seguiu no clique)
+                    e, retomar = emitir.anotar(self.base, numero, retomada=emitir.daqui_a(RETOMAR)), True
+                else:
+                    e = emitir.anotar(self.base, numero, aviso="emissão interrompida inesperadamente. Verifique no GW o que já foi concluído")
             if numero == COMPLEMENTAR:
                 self.aviso = "CT-e autorizado. DACTE salvo na pasta da placa." if codigo == 0 else "O CT-e complementar não foi concluído."
                 if not na_frente():
                     self.avisar("CT-e complementar", self.aviso, PRONTO if codigo == 0 else CHAMANDO, self.aviso)
+            elif retomar:
+                self.aviso = f"Carga {numero}: emissão interrompida. Nova tentativa às {e['retomada'][11:16]}."
+                vigia.registrar(self.base, f"Carga {numero}: emissão interrompida sem motivo conhecido depois do CT-e {e['cte']}. Nova tentativa automática às {e['retomada'][11:16]}.")
+                janela.janela.destroy()
             elif e.get("etapa") == "pronto":
                 gravar_feitas(self.base, ler_feitas(self.base) | {numero})
                 if zap.ligado(self.base) and not e.get("whatsapp") and not e.get("zap"):
@@ -1379,6 +1388,14 @@ class Central:
         estado = self.estado_sefaz()
         segura = not self.olhou or pausada(self.base) or estado == "fora" or estado is None and any(not self.presa(x) for x in self.esperando())  # com a SEFAZ caida, carga nova espera o teste
         ordem = sorted(self.todas, key=lambda n: (not self.furou(n), int(n)))  # a escolhida pela pessoa, depois a mais antiga
+        if not segura and self.gw is None and self.correio is None and self.cancelando is None:
+            for n in ordem:  # interrompida sem motivo conhecido depois do CT-e: a segunda tentativa (a ultima sozinha)
+                e = emissao(self.base, n)
+                if e.get("retomada") and not e.get("retomou") and e.get("etapa") != "pronto" and not e.get("aviso") and e["retomada"] <= emitir.daqui_a(0):
+                    emitir.anotar(self.base, n, retomou=emitir.daqui_a(0))
+                    vigia.registrar(self.base, f"Carga {n}: nova tentativa automática da emissão.")
+                    self.emitir(n, auto=True)
+                    return
         for n in ordem if self.gw is None and self.correio is None and self.cancelando is None else []:  # o e-mail de cancelamento usa o mesmo GW  # primeiro o que pode sair agora: carga esperando XML nao segura a fila
             c, (codigo, _, falta) = self.todas[n]
             e = emissao(self.base, n)

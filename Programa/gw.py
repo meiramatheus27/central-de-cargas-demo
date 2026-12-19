@@ -794,7 +794,48 @@ def main():
     return codigo
 
 
+class _EmDois:
+    """Escreve na janela da emissao e no arquivo da carga."""
+
+    def __init__(self, tela, arquivo):
+        self.tela, self.arquivo = tela, arquivo
+
+    def write(self, texto):
+        n = self.tela.write(texto)
+        try:
+            self.arquivo.write(texto)
+            self.arquivo.flush()
+        except Exception:
+            pass
+        return n
+
+    def flush(self):
+        self.tela.flush()
+
+    def __getattr__(self, nome):
+        return getattr(self.tela, nome)
+
+
+def guardar_saida():
+    """Tudo o que a emissao escreve, inclusive um erro desconhecido, fica em Programa\\emissao\\<carga>.log
+    (18/12/2026: a 117570 parou no CIOT e o motivo so apareceu na janela, que fecha)."""
+    if len(sys.argv) < 2 or not sys.argv[1].isdigit():
+        return
+    arq = BASE / "Programa" / "emissao" / f"{sys.argv[1]}.log"
+    try:
+        arq.parent.mkdir(exist_ok=True)
+        if arq.exists() and arq.stat().st_size > 2_000_000:
+            arq.unlink()  # nao cresce sem fim
+        f = open(arq, "a", encoding="utf-8")
+        f.write(f"\n===== {datetime.now():%d/%m/%Y %H:%M:%S} =====\n")
+        f.flush()
+    except OSError:
+        return
+    sys.stdout, sys.stderr = _EmDois(sys.stdout, f), _EmDois(sys.stderr, f)
+
+
 def executar():
+    guardar_saida()
     try:
         return main()
     except Problema as e:
