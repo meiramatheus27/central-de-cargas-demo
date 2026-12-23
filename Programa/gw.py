@@ -778,6 +778,8 @@ def main():
             print(f"\n*** PAREI: {motivo}. ***")
             if isinstance(e, emitir.SefazFora):
                 emitir.marcar_sefaz(BASE, numero, motivo)
+            elif conversa.AUTO and isinstance(e, emitir.rota.NaoCarregou):
+                emitir.marcar_rota(BASE, numero, motivo)
             elif d["empresa"] in emitir.CONTAS:
                 emitir.anotar(BASE, numero, aviso=resumo_do_motivo(motivo))
         finally:

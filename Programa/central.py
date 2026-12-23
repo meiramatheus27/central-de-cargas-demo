@@ -896,9 +896,11 @@ class Central:
             codigo = janela.returncode
             self.gw, self.auto = None, False
             e = emissao(self.base, numero)
-            retomar = False
+            retomar, porque = False, "interrompida sem motivo conhecido"
             if auto and e.get("etapa") != "pronto" and not e.get("aviso"):
-                if e.get("cte") and not e.get("retomada"):  # CT-e autorizado: tenta de novo sozinha, uma vez (18/12/2026: a 0000 parou no CIOT e seguiu no clique)
+                if e.get("retomada") and not e.get("retomou"):  # a propria emissao marcou a nova tentativa (emitir.marcar_rota)
+                    retomar, porque = True, "interrompida porque o GW não carregou a rota do MDF-e,"
+                elif e.get("cte") and not e.get("retomada"):  # CT-e autorizado: tenta de novo sozinha, uma vez (18/12/2026: a 0000 parou no CIOT e seguiu no clique)
                     e, retomar = emitir.anotar(self.base, numero, retomada=emitir.daqui_a(RETOMAR)), True
                 else:
                     e = emitir.anotar(self.base, numero, aviso="emissão interrompida inesperadamente. Verifique no GW o que já foi concluído")
@@ -908,7 +910,7 @@ class Central:
                     self.avisar("CT-e complementar", self.aviso, PRONTO if codigo == 0 else CHAMANDO, self.aviso)
             elif retomar:
                 self.aviso = f"Carga {numero}: emissão interrompida. Nova tentativa às {e['retomada'][11:16]}."
-                vigia.registrar(self.base, f"Carga {numero}: emissão interrompida sem motivo conhecido depois do CT-e {e['cte']}. Nova tentativa automática às {e['retomada'][11:16]}.")
+                vigia.registrar(self.base, f"Carga {numero}: emissão {porque} depois do CT-e {e['cte']}. Nova tentativa automática às {e['retomada'][11:16]}.")
                 janela.janela.destroy()
             elif e.get("etapa") == "pronto":
                 gravar_feitas(self.base, ler_feitas(self.base) | {numero})
@@ -1389,7 +1391,7 @@ class Central:
         segura = not self.olhou or pausada(self.base) or estado == "fora" or estado is None and any(not self.presa(x) for x in self.esperando())  # com a SEFAZ caida, carga nova espera o teste
         ordem = sorted(self.todas, key=lambda n: (not self.furou(n), int(n)))  # a escolhida pela pessoa, depois a mais antiga
         if not segura and self.gw is None and self.correio is None and self.cancelando is None:
-            for n in ordem:  # interrompida sem motivo conhecido depois do CT-e: a segunda tentativa (a ultima sozinha)
+            for n in ordem:  # interrompida depois do CT-e: a segunda tentativa (a ultima sozinha) ou, sem a rota na tela do GW, ate 3 (emitir.RETOMAR_ROTA)
                 e = emissao(self.base, n)
                 if e.get("retomada") and not e.get("retomou") and e.get("etapa") != "pronto" and not e.get("aviso") and e["retomada"] <= emitir.daqui_a(0):
                     emitir.anotar(self.base, n, retomou=emitir.daqui_a(0))

@@ -340,6 +340,19 @@ def daqui_a(minutos):
     return (datetime.now() + timedelta(minutes=minutos)).isoformat(timespec="seconds")
 
 
+RETOMAR_ROTA = (2, 5, 10)  # minutos ate cada nova tentativa sozinha quando o GW nao carrega a rota do MDF-e (22/12/2026, carga 0000)
+
+
+def marcar_rota(base, numero, motivo):
+    """O GW nao carregou a rota, com o CT-e autorizado e o MDF-e ainda nao mandado salvar: a Central continua sozinha. Depois da ultima vez, chama a pessoa."""
+    e = ler(base, numero)
+    vez = e.get("rota_vez") or 0
+    if e.get("cte") and e.get("etapa") in (None, "mdfe") and not e.get("pedido") and vez < len(RETOMAR_ROTA):
+        anotar(base, numero, retomada=daqui_a(RETOMAR_ROTA[vez]), retomou="", rota_vez=vez + 1)
+    else:
+        anotar(base, numero, aviso=motivo)
+
+
 def marcar_sefaz(base, numero, motivo):
     """Guarda quando a Central tenta de novo. Depois de um dia inteiro, para e deixa com a pessoa."""
     desde = ler(base, numero).get("sefaz_desde") or daqui_a(0)
@@ -535,13 +548,24 @@ def conferir_mdfe(pagina, d, c):
     return erros
 
 
+PREENCHER = 4  # vezes que o manifesto e preenchido quando a tela do GW nao traz a rota que existe
+
+
 def preencher_com_rota(ctx, pagina, d, c, base, avisos):
     """Preenche o manifesto. Sem rota para o destino, resolve e preenche de novo, para o GW ja trazer a rota."""
+    falhas = 0
     while True:
         preencher_mdfe(pagina, d, c)
         t = rota.da_tela(pagina)
-        if not t["rota"] and rota.resolver(ctx, pagina, d, t, base, avisos):
-            t = rota.da_tela(pagina)
+        try:
+            if not t["rota"] and rota.resolver(ctx, pagina, d, t, base, avisos):
+                t = rota.da_tela(pagina)
+        except rota.NaoCarregou:
+            falhas += 1
+            if falhas >= PREENCHER:
+                raise
+            print(f"O GW não trouxe a rota no manifesto. Preenchendo de novo ({falhas + 1} de {PREENCHER}).", flush=True)
+            continue
         if t["rota"]:
             d["rota_gw"] = f"{t['rota']} (destino {t['destino']}/{t['uf_destino']})"
             print(f"Rota: {d['rota_gw']}", flush=True)
@@ -562,6 +586,9 @@ def salvar_mdfe(ctx, pagina, d, c, base, avisos):
             if pagina.is_closed():
                 raise
             erros = [str(e).splitlines()[0]]
+            if isinstance(e, Error):  # o texto em ingles fica so no log
+                print(f"Erro do navegador: {erros[0]}", flush=True)
+                erros = ["o GW não respondeu durante o preenchimento"]
         if not erros:
             break
         if vez == 1:

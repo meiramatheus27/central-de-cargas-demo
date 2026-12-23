@@ -44,6 +44,7 @@ FRASES = [(re.compile(a, re.I | re.S), b) for a, b in (
     (r"qual é a série|saber a série", "série do MDF-e não informada. Responda na Central"),
     (r"falta encerrar o MDF-e|ficar encerrado", "MDF-e anterior do caminhão não foi encerrado. Encerre no GW"),
     (r"CIOT.*(consulta respondeu|confira o CIOT)|confira o CIOT", "CIOT com resposta inesperada. Verifique na Central"),
+    (r"não carregou a rota", "o GW não carregou a rota do MDF-e. Clique em Continuar emissão na Central"),
     (r"mais de uma rota", "mais de uma rota para o destino. Escolha na Central"),
     (r"\brota\b", "rota não cadastrada no GW. Responda na Central"),
     (r"MOTORISTA:", "motorista não informado no CT-e. Resolva na janela do GW"),
