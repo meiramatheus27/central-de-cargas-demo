@@ -278,12 +278,25 @@ def ler_agora(base, segundos=150):
     return False
 
 
+def virou_o_dia(f, d, hoje):
+    """A emissao atravessou a meia-noite (24/12/2026, carga 0000: tela preenchida 23:59, conferida 00:00): a previsao de entrega passa
+    para hoje. So troca a data que o proprio programa escreveu; qualquer outra na tela continua parando na conferencia."""
+    antes = d.get("previsao")
+    if not antes or antes == hoje or gw.valor_de(f, "dtprevisao") != antes:
+        return
+    gw.por(f, "dtprevisao", hoje)
+    d["previsao"] = hoje
+    print(f"O dia virou durante a emissão: previsão de entrega atualizada de {antes} para {hoje}.", flush=True)
+
+
 def transmitir_cte(ctx, pagina, f, d, base, avisos):
     ler_agora(base)
     ainda_vale(base, d["numero"], d["empresa"])
     # sem pergunta (pedido do usuario em 11/12/2026): a conferencia logo abaixo e que decide
     print(f"CT-e: {len(d['notas'])} notas, R$ {d['valor']}, frete {d['frete']}, {d['placa']}, para {d['nome_destino']}", flush=True)
-    erros = gw.conferir(f, d, d["destino"], gw.date.today().strftime("%d/%m/%Y")) + gw.conferir_cobranca(pagina, f, d["frete"], d["empresa"])
+    hoje = gw.date.today().strftime("%d/%m/%Y")
+    virou_o_dia(f, d, hoje)
+    erros = gw.conferir(f, d, d["destino"], hoje) + gw.conferir_cobranca(pagina, f, d["frete"], d["empresa"])
     if erros:
         raise Problema("a tela mudou depois da conferência: " + "; ".join(erros))
     botao = botao_transmitir(pagina)

@@ -474,6 +474,7 @@ def preencher(pagina, f, d, destino, hoje):
     f.evaluate("() => { const e = document.getElementById('respseg'); e.value = '4'; e.dispatchEvent(new Event('change', {bubbles: true})); }")
     por(f, "valor_frete", d["frete"])
     por(f, "dtprevisao", hoje)
+    d["previsao"] = hoje  # emitir.virou_o_dia: a emissao pode atravessar a meia-noite
     for i, linha in enumerate(d["obs"][:3], 1):
         por(f, f"obs_lin{i}", linha)
     pagina.wait_for_timeout(1000)
