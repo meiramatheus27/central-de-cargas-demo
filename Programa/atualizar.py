@@ -5,6 +5,7 @@ Um computador com programa mais velho nunca regrava o pacote (pacote.montar perg
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -47,6 +48,16 @@ def do_pacote(zip_):
             return json.loads(z.read(MANIFESTO))
     except (OSError, KeyError, ValueError, zipfile.BadZipFile):
         return None
+
+
+def numero(zip_):
+    """Numero da versao que esta no pacote (versao.py), ou "" se nao der para ler."""
+    try:
+        with zipfile.ZipFile(zip_) as z:
+            achado = re.search(r'(?m)^VERSAO = "([\d.]+)"', z.read("Programa/versao.py").decode("utf-8"))
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+        return ""
+    return achado[1] if achado else ""
 
 
 def comparar(local, pacote):

@@ -41,6 +41,7 @@ import pacote
 import relatorio
 import saude
 import seca
+import versao
 import vigia
 import visual as v
 import whatsapp
@@ -260,6 +261,7 @@ class Central:
         self.falha_desde, self.reiniciei_falha = None, 0  # desde quando alguma conta do Fast Delivery so falha; quando o monitoramento foi reiniciado por isso
         self.vigia_desde, self.passo = None, time.time()  # desde quando a Central ve o vigia aberto; ultima volta (para notar o modo de espera)
         self.versao_em, self.versao_nova = time.time(), None  # atualizacao automatica: quando conferiu o pacote, e o que achou
+        self.atualizando, self.numero_novo = 0, ""  # hora do clique em Atualizar versao, e o numero que esta no pacote
         self.de_verdade = Path(base).resolve() == PROGRAMA.parent.resolve()  # correio/cancelar/encerrar usam a pasta deles: so a Central de verdade chama (os testes usam outra base)
         self.energia, self.olhar_energia = energia.Vigia(), self.de_verdade  # tomada e bateria do notebook (os testes ligam o olhar_energia)
         self.retomar_zap()
@@ -294,18 +296,16 @@ class Central:
                 self.ligar_fn()
 
     def ver_versao(self):
-        """Em espera (outro computador emitindo), de 10 em 10 minutos: se o pacote tem programa mais novo, troca e reabre a Central."""
-        if self.versao_nova:
-            zip_, m = self.versao_nova
-            self.versao_nova = None
-            try:
-                mudou = atualizar.aplicar(self.base, zip_, m)
-            except (OSError, ValueError, KeyError) as e:
-                vigia.registrar(self.base, f"Atualização automática não aplicada: {e}")
-                return
-            vigia.registrar(self.base, f"Programa atualizado pelo pacote ({len(mudou)} arquivos). Reabrindo a Central.")
-            atualizar.reabrir(self.base)
-            self.raiz.destroy()
+        """De 10 em 10 minutos ve se o pacote tem programa mais novo. Em espera (outro computador emitindo), troca e reabre.
+        Ativa, mostra o botao Atualizar versao (pedido do usuario em 30/12/2026) e troca depois do clique, com o monitoramento parado."""
+        if self.atualizando:
+            if not self.vigia_ligado() and not self.ocupada():
+                self.trocar_versao()
+            elif time.time() - self.atualizando > 180:
+                self.atualizando, self.aviso = 0, "Não foi possível atualizar agora. Tente novamente."
+            return
+        if self.versao_nova and self.outro:
+            self.trocar_versao()
             return
         if not self.de_verdade or self.versao_em == -1 or time.time() - self.versao_em < atualizar.CONFERIR:
             return
@@ -315,12 +315,49 @@ class Central:
             try:
                 pasta = pacote.destino(self.base)
                 m = atualizar.nova(self.base, pasta / "arquivos.zip") if pasta else None
+                self.numero_novo = atualizar.numero(pasta / "arquivos.zip") if m else ""
                 self.versao_nova = (pasta / "arquivos.zip", m) if m else None
             except OSError:
                 pass  # OneDrive fora agora: confere na proxima vez
             self.versao_em = time.time()
 
         threading.Thread(target=conferir, daemon=True).start()
+
+    def trocar_versao(self):
+        zip_, m = self.versao_nova
+        self.versao_nova, self.atualizando = None, 0
+        try:
+            mudou = atualizar.aplicar(self.base, zip_, m)
+        except (OSError, ValueError, KeyError) as e:
+            vigia.registrar(self.base, f"Atualização automática não aplicada: {e}")
+            self.aviso = "Não foi possível atualizar agora. Nova tentativa em 10 minutos."
+            if not self.outro and not self.vigia_ligado():
+                self.ligar_fn()
+            return
+        vigia.registrar(self.base, f"Programa atualizado pelo pacote ({len(mudou)} arquivos). Reabrindo a Central.")
+        atualizar.reabrir(self.base)
+        self.raiz.destroy()
+
+    def ocupada(self):
+        """Algo conversando com o GW, o WhatsApp ou o e-mail: trocar o programa agora cortaria no meio."""
+        return any(x is not None for x in (self.gw, self.correio, self.cancelando, self.zap, self.ensaio))
+
+    def pedir_versao(self):
+        if self.ocupada():
+            messagebox.showinfo("Atualizar versão", "Aguarde a emissão ou o envio em andamento terminar.", parent=self.raiz)
+            return
+        self.atualizando, self.aviso = time.time(), "Atualizando a versão..."
+        if self.vigia_ligado():
+            (self.base / "Programa" / vigia.PARAR).touch()
+
+    def mostrar_versao(self):
+        """O botao so aparece com versao nova e esta Central ativa (em espera ela se atualiza sozinha)."""
+        if self.versao_nova and not self.outro:
+            self.b_versao.configure(text=f"Atualizar versão {self.numero_novo}".strip())
+            if not self.b_versao.winfo_manager():
+                self.b_versao.pack(side="bottom", fill="x", padx=14)
+        elif self.b_versao.winfo_manager():
+            self.b_versao.pack_forget()
 
     def desenhar(self):
         r = self.raiz
@@ -415,8 +452,10 @@ class Central:
                                                                                     lambda q=q, n=n: q.configure(fg_color=v.LATERAL_ITEM if n == self.pagina else "transparent")))
             self.menu[nome] = q
         self.menu["cargas"].configure(fg_color=v.LATERAL_ITEM)
+        v.texto(lado, f"Versão {versao.VERSAO}", 11, cor=v.LATERAL_TEXTO).pack(side="bottom", anchor="w", padx=18, pady=(0, 12))
         self.escuro = ctk.CTkSwitch(lado, text="Modo escuro", command=self.trocar_tema, font=v.fonte(12), text_color=v.LATERAL_TEXTO, progress_color=v.ACAO)
-        self.escuro.pack(side="bottom", anchor="w", padx=18, pady=18)
+        self.escuro.pack(side="bottom", anchor="w", padx=18, pady=(12, 8))
+        self.b_versao = v.botao(lado, "Atualizar versão", self.pedir_versao)
         if ctk.get_appearance_mode() == "Dark":
             self.escuro.select()
 
@@ -942,9 +981,10 @@ class Central:
                     "CT-e da carga " + numero, f"O CT-e da carga {numero} foi salvo e transmitido?\n\nSim: a carga vai para Emitidas.\nNão: continua em Cargas.", parent=self.raiz):
                 gravar_feitas(self.base, ler_feitas(self.base) | {numero})
         self.ver_outro()
-        if self.outro:
+        self.ver_versao()
+        self.mostrar_versao()
+        if self.outro or self.atualizando:  # atualizando: nada novo comeca
             self.atualizar()
-            self.ver_versao()
             return
         self.vigia_preso()
         self.religar()
