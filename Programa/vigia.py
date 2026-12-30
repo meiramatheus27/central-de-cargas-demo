@@ -283,13 +283,23 @@ LER_LINHAS = """() => {
 }"""
 
 
+def placa_certa(placa):
+    """Placa cadastrada errada no Fast Delivery -> a certa, a do documento, que o GW e o CIOT precisam (Programa\\placas_erradas.csv,
+    errada;certa; pedido do usuario em 29/12/2026)."""
+    try:
+        linhas = (PROGRAMA / "placas_erradas.csv").read_text(encoding="utf-8-sig").split()
+    except OSError:
+        return placa
+    return dict(x.upper().split(";")[:2] for x in linhas if ";" in x).get(placa, placa)
+
+
 def limpar_linha(l):
     placa = re.search(r"\b[A-Z]{3}\d[A-Z0-9]\d{2}\b", l["placa"].upper())
     # o nome vem depois das iniciais do motorista ("ES\nERALDO ...")
     nome = re.sub(r"^\S{1,2}\s+", "", " ".join(l["motorista"].split()))
     if not re.fullmatch(r"\d+", l["numero"]) or not placa or not re.fullmatch(r"\d\d/\d\d/\d{4}", l["data"]):
         return None
-    return {**l, "placa": placa.group(0), "motorista": nome.upper()}
+    return {**l, "placa": placa_certa(placa.group(0)), "motorista": nome.upper()}
 
 
 def tela_de_login(pagina):
