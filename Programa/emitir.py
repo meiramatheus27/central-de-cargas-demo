@@ -361,7 +361,21 @@ def marcar_rota(base, numero, motivo):
     e = ler(base, numero)
     vez = e.get("rota_vez") or 0
     if e.get("cte") and e.get("etapa") in (None, "mdfe") and not e.get("pedido") and vez < len(RETOMAR_ROTA):
-        anotar(base, numero, retomada=daqui_a(RETOMAR_ROTA[vez]), retomou="", rota_vez=vez + 1)
+        anotar(base, numero, retomada=daqui_a(RETOMAR_ROTA[vez]), retomou="", retomada_porque="", rota_vez=vez + 1)
+    else:
+        anotar(base, numero, aviso=motivo)
+
+
+RETOMAR_GW = (2, 5, 10)  # minutos ate cada nova tentativa sozinha quando o GW para de responder (31/12/2026, carga 0000: o notebook dormiu no meio)
+
+
+def marcar_gw(base, numero, motivo):
+    """O GW saiu do ar, pediu login ou demorou demais, com o CT-e autorizado e nada mandado sem resposta: a Central continua sozinha. Depois da ultima
+    vez, chama a pessoa."""
+    e = ler(base, numero)
+    vez = e.get("gw_vez") or 0
+    if e.get("cte") and e.get("etapa") != "pronto" and not e.get("pedido") and vez < len(RETOMAR_GW):
+        anotar(base, numero, retomada=daqui_a(RETOMAR_GW[vez]), retomou="", retomada_porque="interrompida porque o GW não respondeu,", gw_vez=vez + 1)
     else:
         anotar(base, numero, aviso=motivo)
 

@@ -937,8 +937,8 @@ class Central:
             e = emissao(self.base, numero)
             retomar, porque = False, "interrompida sem motivo conhecido"
             if auto and e.get("etapa") != "pronto" and not e.get("aviso"):
-                if e.get("retomada") and not e.get("retomou"):  # a propria emissao marcou a nova tentativa (emitir.marcar_rota)
-                    retomar, porque = True, "interrompida porque o GW não carregou a rota do MDF-e,"
+                if e.get("retomada") and not e.get("retomou"):  # a propria emissao marcou a nova tentativa (emitir.marcar_rota, marcar_gw)
+                    retomar, porque = True, e.get("retomada_porque") or "interrompida porque o GW não carregou a rota do MDF-e,"
                 elif e.get("cte") and not e.get("retomada"):  # CT-e autorizado: tenta de novo sozinha, uma vez (18/12/2026: a 0000 parou no CIOT e seguiu no clique)
                     e, retomar = emitir.anotar(self.base, numero, retomada=emitir.daqui_a(RETOMAR)), True
                 else:

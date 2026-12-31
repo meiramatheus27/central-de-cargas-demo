@@ -746,7 +746,7 @@ def esperar_fechar(ctx):
 
 
 def main():
-    from playwright.sync_api import Error, sync_playwright
+    from playwright.sync_api import Error, TimeoutError as Demorou, sync_playwright
     import emitir
 
     numero = sys.argv[1] if len(sys.argv) > 1 else escolher_carga()
@@ -781,6 +781,8 @@ def main():
                 emitir.marcar_sefaz(BASE, numero, motivo)
             elif conversa.AUTO and isinstance(e, emitir.rota.NaoCarregou):
                 emitir.marcar_rota(BASE, numero, motivo)
+            elif conversa.AUTO and d["empresa"] in emitir.CONTAS and isinstance(e, (SemResposta, Demorou)):
+                emitir.marcar_gw(BASE, numero, resumo_do_motivo(motivo))
             elif d["empresa"] in emitir.CONTAS:
                 emitir.anotar(BASE, numero, aviso=resumo_do_motivo(motivo))
         finally:
